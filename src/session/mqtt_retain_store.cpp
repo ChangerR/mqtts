@@ -16,7 +16,7 @@ RetainStore::RetainStore(MQTTAllocator* allocator)
 
 RetainStore::~RetainStore()
 {
-  for (std::unordered_map<std::string, Node*>::iterator it = root_.children.begin();
+  for (std::map<std::string, Node*>::iterator it = root_.children.begin();
        it != root_.children.end(); ++it) {
     destroy_node(it->second);
   }
@@ -27,7 +27,7 @@ RetainStore::~RetainStore()
 void RetainStore::destroy_node(Node* node)
 {
   if (node) {
-    for (std::unordered_map<std::string, Node*>::iterator it = node->children.begin();
+    for (std::map<std::string, Node*>::iterator it = node->children.begin();
          it != node->children.end(); ++it) {
       destroy_node(it->second);
     }
@@ -68,7 +68,7 @@ RetainStore::Node* RetainStore::descend(Node* node, const std::vector<std::strin
 {
   Node* ret = node;
   for (size_t i = 0; i < segments.size(); ++i) {
-    std::unordered_map<std::string, Node*>::iterator found = ret->children.find(segments[i]);
+    std::map<std::string, Node*>::iterator found = ret->children.find(segments[i]);
     if (found == ret->children.end()) {
       if (!create) {
         ret = nullptr;
@@ -121,7 +121,7 @@ bool RetainStore::erase_at(Node* node, const std::string& topic, const std::vect
       ret = true;
     }
   } else {
-    std::unordered_map<std::string, Node*>::iterator found = node->children.find(segments[index]);
+    std::map<std::string, Node*>::iterator found = node->children.find(segments[index]);
     if (found == node->children.end()) {
       ret = false;
     } else {
@@ -161,8 +161,7 @@ bool RetainStore::peek(const std::string& topic, RetainedCopy& out,
     const Node* node = &root_;
     const std::vector<std::string> segments = split(topic);
     for (size_t i = 0; i < segments.size(); ++i) {
-      std::unordered_map<std::string, Node*>::const_iterator found =
-          node->children.find(segments[i]);
+      std::map<std::string, Node*>::const_iterator found = node->children.find(segments[i]);
       if (found == node->children.end()) {
         node = nullptr;
         break;
@@ -343,6 +342,42 @@ RetainWriteResult RetainStore::store(const PublishPacket& packet, const MQTTStri
   return result;
 }
 
+bool RetainStore::can_prune(const MatchPick& pick, const std::string& subtree_topic) const
+{
+  bool ret = false;
+  if (pick.limit > 0 && pick.best.size() == pick.limit &&
+      !(subtree_topic < pick.best.top().topic)) {
+    ret = true;
+  }
+  return ret;
+}
+
+bool RetainStore::filter_matches(const Node* node, const std::vector<std::string>& filter,
+                                 size_t index, bool root_level) const
+{
+  bool ret = false;
+  if (node != nullptr) {
+    if (index == filter.size()) {
+      ret = node->has_message;
+    } else if (filter[index] == "#") {
+      ret = index + 1 == filter.size();
+    } else if (filter[index] == "+") {
+      for (std::map<std::string, Node*>::const_iterator it = node->children.begin();
+           it != node->children.end() && !ret; ++it) {
+        if (!(root_level && !it->first.empty() && it->first[0] == '$')) {
+          ret = filter_matches(it->second, filter, index + 1, false);
+        }
+      }
+    } else {
+      std::map<std::string, Node*>::const_iterator found = node->children.find(filter[index]);
+      if (found != node->children.end()) {
+        ret = filter_matches(found->second, filter, index + 1, false);
+      }
+    }
+  }
+  return ret;
+}
+
 void RetainStore::offer(MatchPick& pick, RetainedCopy copy) const
 {
   if (pick.limit == 0) {
@@ -380,12 +415,18 @@ void RetainStore::collect(Node* node, const std::string& topic, bool at_root,
                           std::vector<std::string>& expired) const
 {
   consider(node, topic, now, pick, expired);
-  for (std::unordered_map<std::string, Node*>::const_iterator it = node->children.begin();
+  for (std::map<std::string, Node*>::const_iterator it = node->children.begin();
        it != node->children.end(); ++it) {
     if (at_root && !it->first.empty() && it->first[0] == '$') {
       continue;
     }
-    collect(it->second, join_topic(topic, it->first, at_root), false, now, pick, expired);
+    const std::string child_topic = join_topic(topic, it->first, at_root);
+    if (can_prune(pick, child_topic)) {
+      pick.truncated = true;
+      break;
+    } else {
+      collect(it->second, child_topic, false, now, pick, expired);
+    }
   }
 }
 
@@ -403,19 +444,39 @@ void RetainStore::walk(Node* node, const std::string& topic, const std::vector<s
           collect(node, topic, root_level, now, pick, expired);
         }
       } else if (segment == "+") {
-        for (std::unordered_map<std::string, Node*>::const_iterator it = node->children.begin();
+        for (std::map<std::string, Node*>::const_iterator it = node->children.begin();
              it != node->children.end(); ++it) {
           if (root_level && !it->first.empty() && it->first[0] == '$') {
             continue;
           }
-          walk(it->second, join_topic(topic, it->first, root_level), filter, index + 1, false, now,
-               pick, expired);
+          const std::string child_topic = join_topic(topic, it->first, root_level);
+          if (can_prune(pick, child_topic)) {
+            for (std::map<std::string, Node*>::const_iterator rest = it;
+                 rest != node->children.end(); ++rest) {
+              if (root_level && !rest->first.empty() && rest->first[0] == '$') {
+                continue;
+              }
+              if (filter_matches(rest->second, filter, index + 1, false)) {
+                pick.truncated = true;
+                break;
+              }
+            }
+            break;
+          } else {
+            walk(it->second, child_topic, filter, index + 1, false, now, pick, expired);
+          }
         }
       } else {
-        std::unordered_map<std::string, Node*>::const_iterator found = node->children.find(segment);
+        std::map<std::string, Node*>::const_iterator found = node->children.find(segment);
         if (!(found == node->children.end())) {
-          walk(found->second, join_topic(topic, segment, root_level), filter, index + 1, false, now,
-               pick, expired);
+          const std::string child_topic = join_topic(topic, segment, root_level);
+          if (can_prune(pick, child_topic)) {
+            if (filter_matches(found->second, filter, index + 1, false)) {
+              pick.truncated = true;
+            }
+          } else {
+            walk(found->second, child_topic, filter, index + 1, false, now, pick, expired);
+          }
         }
       }
     }
