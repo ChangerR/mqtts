@@ -252,8 +252,18 @@ int MQTTProtocolHandler::process_loop()
       break;
     }
     if (ret != 0) {
-      LOG_ERROR("Failed to read packet from client {}:{}, error: {}", client_ip_.c_str(),
-                client_port_, mqtt_error_string(ret));
+      // MQ_IS_ERR_SOCKET 只覆盖 -3..-1，对端 RST 返回的是 MQ_ERR_SOCKET_RECV(-8)。
+      const bool socket_error = ret <= MQ_ERR_SOCKET && ret >= MQ_ERR_SOCKET_TIMEOUT;
+      if (socket_error && disconnect_received_) {
+        LOG_DEBUG("Failed to read packet from client {}:{}, error: {}", client_ip_.c_str(),
+                  client_port_, mqtt_error_string(ret));
+      } else if (socket_error) {
+        LOG_INFO("Failed to read packet from client {}:{}, error: {}", client_ip_.c_str(),
+                 client_port_, mqtt_error_string(ret));
+      } else {
+        LOG_ERROR("Failed to read packet from client {}:{}, error: {}", client_ip_.c_str(),
+                  client_port_, mqtt_error_string(ret));
+      }
       break;
     }
 
@@ -404,7 +414,11 @@ int MQTTProtocolHandler::read_packet()
 {
   // Check if socket is still valid
   if (!socket_->is_connected()) {
-    LOG_WARN("Client {}:{} disconnected", client_ip_.c_str(), client_port_);
+    if (disconnect_received_) {
+      LOG_DEBUG("Client {}:{} disconnected", client_ip_.c_str(), client_port_);
+    } else {
+      LOG_INFO("Client {}:{} disconnected", client_ip_.c_str(), client_port_);
+    }
     return MQ_ERR_SOCKET;
   }
 
@@ -413,16 +427,26 @@ int MQTTProtocolHandler::read_packet()
   int ret = socket_->recv(buffer_ + bytes_read_, len, watch_.recv_deadline_ms());
   if (MQ_FAIL(ret)) {
     if (ret == MQ_ERR_SOCKET_RECV) {
-      LOG_WARN("Client {}:{} recv error, closing connection", client_ip_.c_str(), client_port_);
+      if (disconnect_received_) {
+        LOG_DEBUG("Client {}:{} recv error, closing connection", client_ip_.c_str(), client_port_);
+      } else {
+        LOG_INFO("Client {}:{} recv error, closing connection", client_ip_.c_str(), client_port_);
+      }
+    } else if (disconnect_received_) {
+      LOG_DEBUG("Client {}:{} disconnected unexpectedly", client_ip_.c_str(), client_port_);
     } else {
-      LOG_WARN("Client {}:{} disconnected unexpectedly", client_ip_.c_str(), client_port_);
+      LOG_INFO("Client {}:{} disconnected unexpectedly", client_ip_.c_str(), client_port_);
     }
     return ret;
   }
 
   // Check if connection closed
   if (len == 0) {
-    LOG_WARN("Client {}:{} closed connection", client_ip_.c_str(), client_port_);
+    if (disconnect_received_) {
+      LOG_DEBUG("Client {}:{} closed connection", client_ip_.c_str(), client_port_);
+    } else {
+      LOG_INFO("Client {}:{} closed connection", client_ip_.c_str(), client_port_);
+    }
     return MQ_ERR_SOCKET;
   }
 
@@ -1069,8 +1093,16 @@ int MQTTProtocolHandler::handle_connect(const ConnectPacket* packet)
       }
     }
   } else if (MQ_SUCC(ret)) {
-    LOG_WARN("No authentication manager configured, allowing unauthenticated access for client {}:{}",
-             client_ip_.c_str(), client_port_);
+    static std::atomic<bool> unauthenticated_warned(false);
+    if (!unauthenticated_warned.exchange(true, std::memory_order_relaxed)) {
+      LOG_WARN(
+          "No authentication manager configured, allowing unauthenticated access for client {}:{}",
+          client_ip_.c_str(), client_port_);
+    } else {
+      LOG_DEBUG(
+          "No authentication manager configured, allowing unauthenticated access for client {}:{}",
+          client_ip_.c_str(), client_port_);
+    }
   }
 
   if (MQ_SUCC(ret) && session_manager_ && session_manager_->durable_store()) {
@@ -1600,42 +1632,45 @@ int MQTTProtocolHandler::handle_pingresp()
 
 int MQTTProtocolHandler::handle_disconnect(const DisconnectPacket* packet)
 {
+  int ret = MQ_SUCCESS;
+  disconnect_received_ = true;
   LOG_DEBUG("Processing DISCONNECT from client {}:{} (reason: 0x{:02x})", client_ip_.c_str(),
             client_port_, static_cast<uint8_t>(packet->reason_code));
 
   if (!connected_) {
     LOG_ERROR("Received DISCONNECT but client {}:{} not connected", client_ip_.c_str(),
               client_port_);
-    return MQ_ERR_SESSION_NOT_CONNECTED;
-  }
-
-  if (durable_epoch_ && packet->properties.has_session_expiry_interval) {
-    if (session_expiry_interval_ == 0 && packet->properties.session_expiry_interval != 0) {
-      if (socket_)
-        socket_->close();
-      return MQ_ERR_PACKET_INVALID;
+    ret = MQ_ERR_SESSION_NOT_CONNECTED;
+  } else if (durable_epoch_ && packet->properties.has_session_expiry_interval &&
+             session_expiry_interval_ == 0 && packet->properties.session_expiry_interval != 0) {
+    if (socket_) {
+      socket_->close();
     }
-    session_expiry_interval_ = std::min(packet->properties.session_expiry_interval,
-                                        session_manager_->durable_store()->max_session_expiry());
-    session_manager_->durable_store()->disconnect(from_mqtt_string(client_id_), durable_epoch_,
-                                                  packet->properties.session_expiry_interval);
-  } else if (packet->properties.has_session_expiry_interval) {
-    session_expiry_interval_ = packet->properties.session_expiry_interval;
-  }
-  // 0x00 丢弃遗嘱。0x04 以及其他原因码都要发布。
-  will_discard_ = packet->reason_code == ReasonCode::NormalDisconnection;
-  // Unregister from session manager before marking as disconnected
-  cleanup_session_registration("on DISCONNECT packet");
-  LOG_INFO("Client {}:{} disconnected with reason code: 0x{:02x}", client_ip_.c_str(), client_port_,
-           static_cast<uint8_t>(packet->reason_code));
+    ret = MQ_ERR_PACKET_INVALID;
+  } else {
+    if (durable_epoch_ && packet->properties.has_session_expiry_interval) {
+      session_expiry_interval_ = std::min(packet->properties.session_expiry_interval,
+                                          session_manager_->durable_store()->max_session_expiry());
+      session_manager_->durable_store()->disconnect(from_mqtt_string(client_id_), durable_epoch_,
+                                                    packet->properties.session_expiry_interval);
+    } else if (packet->properties.has_session_expiry_interval) {
+      session_expiry_interval_ = packet->properties.session_expiry_interval;
+    }
+    // 0x00 丢弃遗嘱。0x04 以及其他原因码都要发布。
+    will_discard_ = packet->reason_code == ReasonCode::NormalDisconnection;
+    // Unregister from session manager before marking as disconnected
+    cleanup_session_registration("on DISCONNECT packet");
+    LOG_INFO("Client {}:{} disconnected with reason code: 0x{:02x}", client_ip_.c_str(),
+             client_port_, static_cast<uint8_t>(packet->reason_code));
 
-  // 关闭socket连接
-  if (socket_) {
-    LOG_DEBUG("Closing socket for client {}:{}", client_ip_.c_str(), client_port_);
-    socket_->close();
+    // 关闭socket连接
+    if (socket_) {
+      LOG_DEBUG("Closing socket for client {}:{}", client_ip_.c_str(), client_port_);
+      socket_->close();
+    }
   }
 
-  return MQ_SUCCESS;
+  return ret;
 }
 
 int MQTTProtocolHandler::handle_auth(const AuthPacket* packet)
@@ -2483,7 +2518,7 @@ int MQTTProtocolHandler::register_session_with_manager()
     return MQ_ERR_SESSION_REGISTER;
   }
 
-  LOG_INFO("Client {} successfully registered with session manager", from_mqtt_string(client_id_));
+  LOG_DEBUG("Client {} successfully registered with session manager", from_mqtt_string(client_id_));
   return MQ_SUCCESS;
 }
 

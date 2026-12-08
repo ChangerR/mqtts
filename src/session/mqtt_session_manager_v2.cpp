@@ -315,8 +315,8 @@ int ThreadLocalSessionManager::register_handler(const MQTTString& client_id,
   // 创建新的SessionInfo
   sessions_[client_id_str] = std::unique_ptr<SessionInfo>(new SessionInfo(handler));
 
-  LOG_INFO("Handler registered in thread: {} (total sessions: {})", client_id_str,
-           sessions_.size());
+  LOG_DEBUG("Handler registered in thread: {} (total sessions: {})", client_id_str,
+            sessions_.size());
 
   return MQ_SUCCESS;
 }
@@ -339,8 +339,8 @@ int ThreadLocalSessionManager::unregister_handler(const MQTTString& client_id)
       ret = remove_ret;
     } else {
       sessions_.erase(it);
-      LOG_INFO("Handler unregistered from thread: {} (remaining sessions: {})", client_id_str,
-               sessions_.size());
+      LOG_DEBUG("Handler unregistered from thread: {} (remaining sessions: {})", client_id_str,
+                sessions_.size());
       ret = MQ_SUCCESS;
     }
   }
@@ -2457,8 +2457,13 @@ int GlobalSessionManager::unsubscribe_all_topics(const MQTTString& client_id)
     ret = 0;
   } else {
     int unsubscribed_count = topic_tree_->unsubscribe_all(client_id);
-    LOG_INFO("Unsubscribed client {} from {} topics", from_mqtt_string(client_id),
-             unsubscribed_count);
+    if (unsubscribed_count == 0) {
+      LOG_DEBUG("Unsubscribed client {} from {} topics", from_mqtt_string(client_id),
+                unsubscribed_count);
+    } else {
+      LOG_INFO("Unsubscribed client {} from {} topics", from_mqtt_string(client_id),
+               unsubscribed_count);
+    }
     ret = unsubscribed_count;
   }
   return ret;

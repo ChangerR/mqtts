@@ -255,7 +255,16 @@ void* MQTTServer::accept_routine(void* arg)
       }
       // 检查连接数限制
       if (!server->can_accept_connection()) {
-        LOG_WARN("达到最大连接数限制 ({}), 等待连接释放", server->server_config_.max_connections);
+        // accept_routine 跑在每个工作线程上，节流状态必须跨线程共享。
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count();
+        static std::atomic<int64_t> last_warn_ms(0);
+        int64_t previous_ms = last_warn_ms.load(std::memory_order_relaxed);
+        if (now_ms - previous_ms >= 1000 &&
+            last_warn_ms.compare_exchange_strong(previous_ms, now_ms, std::memory_order_relaxed)) {
+          LOG_WARN("达到最大连接数限制 ({}), 等待连接释放", server->server_config_.max_connections);
+        }
         // 等待一段时间后继续检查
         mqtt::runtime::current_runtime().wait_readable(server->server_socket_->get_fd(), 1000);
         continue;
@@ -302,8 +311,8 @@ void* MQTTServer::accept_routine(void* arg)
       // 增加连接计数
       server->add_connection();
 
-      LOG_INFO("Accepted new connection from {}:{}", client->get_peer_addr(),
-               client->get_peer_port());
+      LOG_DEBUG("Accepted new connection from {}:{}", client->get_peer_addr(),
+                client->get_peer_port());
 
       // Create client context using client's allocator
       void* ctx_mem = client_allocator->allocate(sizeof(ClientContext));
@@ -451,8 +460,13 @@ void MQTTServer::handle_client(ClientContext* ctx)
             ret = MQ_ERR_MEMORY_ALLOC;
           }
           if (ret != 0) {
-            LOG_WARN("WebSocket client {}:{} disconnected with error: {}", ctx->client_ip,
-                     ctx->client_port, ret);
+            if (MQ_IS_ERR_SOCKET(ret)) {
+              LOG_DEBUG("WebSocket client {}:{} disconnected with error: {}", ctx->client_ip,
+                        ctx->client_port, ret);
+            } else {
+              LOG_WARN("WebSocket client {}:{} disconnected with error: {}", ctx->client_ip,
+                       ctx->client_port, ret);
+            }
           }
 
         } else {
@@ -480,7 +494,7 @@ void MQTTServer::handle_client(ClientContext* ctx)
 
   } else {
     // Regular MQTT connection
-    LOG_INFO("Regular MQTT connection from {}:{}", ctx->client_ip, ctx->client_port);
+    LOG_DEBUG("Regular MQTT connection from {}:{}", ctx->client_ip, ctx->client_port);
 
     // Create protocol handler
     MQTTProtocolHandler* handler = new (ctx->allocator->allocate(sizeof(MQTTProtocolHandler)))
@@ -507,7 +521,13 @@ void MQTTServer::handle_client(ClientContext* ctx)
         ret = MQ_ERR_MEMORY_ALLOC;
       }
       if (ret != 0) {
-        LOG_WARN("Client {}:{} disconnected with error: {}", ctx->client_ip, ctx->client_port, ret);
+        if (MQ_IS_ERR_SOCKET(ret)) {
+          LOG_DEBUG("Client {}:{} disconnected with error: {}", ctx->client_ip, ctx->client_port,
+                    ret);
+        } else {
+          LOG_WARN("Client {}:{} disconnected with error: {}", ctx->client_ip, ctx->client_port,
+                   ret);
+        }
       }
     }
 

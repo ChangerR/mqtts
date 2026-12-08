@@ -4,8 +4,8 @@ server:
   bind_address: "0.0.0.0"  # 绑定地址
   port: 1883  # 监听端口
   max_connections: 10000  # 最大连接数
-  backlog: 128  # socket backlog
-  thread_count: 2  # 线程数
+  backlog: 4096  # socket backlog，实际受 net.core.somaxconn 限制
+  thread_count: 0  # 0 = 按 CPU 核数
 
 # MQTT协议配置
 # keep_alive_default 已废弃。写进配置会打 WARN，并且不会生效。
@@ -53,7 +53,7 @@ websocket:
 
 # 日志配置
 log:
-  level: "debug"  # 日志级别: trace, debug, info, warn, error, critical
+  level: "info"  # 日志级别: trace, debug, info, warn, error, critical
   file_path: "logs/mqtt.log"  # 日志文件路径，空字符串输出到控制台
   max_file_size: 10485760  # 日志文件最大大小(字节)
   max_files: 10  # 最大日志文件数量
