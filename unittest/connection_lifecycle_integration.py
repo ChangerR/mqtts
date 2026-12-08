@@ -2,8 +2,11 @@
 """连接生命周期：WS 与 TCP 对等的畸形包、DISCONNECT 关闭、CONNACK 之前不发 DISCONNECT、
 接管等待上限、遗嘱延迟截断、WS 分片与大报文。"""
 import argparse
+import errno
 import os
+import socket
 import struct
+import threading
 import time
 
 from protocol_baseline_integration import (
@@ -283,6 +286,186 @@ def large_packets(binary):
         broker.close()
 
 
+def _recv_exact(sock, count):
+    data = b''
+    while len(data) < count:
+        more = sock.recv(count - len(data))
+        if not more:
+            raise EOFError('short read')
+        data += more
+    return data
+
+
+def _read_mqtt(sock):
+    header = _recv_exact(sock, 1)[0]
+    length, shift = 0, 0
+    while True:
+        byte = _recv_exact(sock, 1)[0]
+        length += (byte & 127) << shift
+        if not byte & 128:
+            break
+        shift += 7
+        if shift > 21:
+            raise AssertionError('remaining length too long')
+    body = _recv_exact(sock, length) if length else b''
+    return header, body
+
+
+def _publish_64kib():
+    topic = b't'
+    payload = b'x' * (64 * 1024)
+    body = struct.pack('!H', len(topic)) + topic + b'\x00' + payload
+    return packet(0x30, body)
+
+
+def _connect_raw(port, client_id, version):
+    sock = socket.socket()
+    sock.settimeout(2)
+    sock.connect(('127.0.0.1', port))
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.sendall(connect_packet(client_id, version, 30))
+    header, body = _read_mqtt(sock)
+    if header != 0x20 or len(body) < 2 or body[1] != 0:
+        sock.close()
+        raise AssertionError('%s CONNACK 0x%02x %s' % (client_id, header, body.hex()))
+    return sock
+
+
+def oversize_publish_gets_disconnect_not_rst(binary):
+    """超大 PUBLISH 必须先读到 DISCONNECT 0x95，再读到 EOF，不能被 RST 吞掉。"""
+    broker = Broker(binary, 1, 30, 10, max_packet_size=1024)
+    publish_packet = _publish_64kib()
+    resets = 0
+    try:
+        for index in range(50):
+            client_id = 'pr7-big-%d' % index
+            sock = _connect_raw(broker.port, client_id, 5)
+            try:
+                sock.sendall(publish_packet)
+                header, body = _read_mqtt(sock)
+                if header != 0xE0 or not body or body[0] != 0x95:
+                    raise AssertionError('%s got 0x%02x %s, want DISCONNECT 0x95' % (
+                        client_id, header, body.hex()))
+                tail = sock.recv(4096)
+                if tail != b'':
+                    raise AssertionError('%s expected EOF, got %r' % (client_id, tail[:16]))
+            except ConnectionResetError:
+                resets += 1
+            finally:
+                sock.close()
+        if resets != 0:
+            raise AssertionError('ConnectionResetError %d/50' % resets)
+    finally:
+        broker.close()
+
+
+def drain_is_bounded(binary):
+    """对端不停灌数据时，排空有上限，新连接仍能马上拿到 CONNACK。"""
+    broker = Broker(binary, 2, 30, 10, max_packet_size=1024)
+    hog = _connect_raw(broker.port, 'pr7-hog', 5)
+    done = {}
+    started = []
+    oversize = _publish_64kib()
+
+    def flood():
+        sent = 0
+        first = True
+        rate = 10 * 1024 * 1024
+        begin = time.monotonic()
+        started.append(begin)
+        try:
+            while True:
+                data = oversize if first else (b'y' * 8192)
+                first = False
+                hog.sendall(data)
+                sent += len(data)
+                elapsed = time.monotonic() - begin
+                ahead = sent / float(rate) - elapsed
+                if ahead > 0:
+                    time.sleep(min(ahead, 0.02))
+                if elapsed > 2.0:
+                    done['error'] = TimeoutError('hog still writable')
+                    done['elapsed'] = elapsed
+                    return
+        except OSError as error:
+            done['error'] = error
+            done['elapsed'] = time.monotonic() - begin
+
+    thread = threading.Thread(target=flood)
+    probe = None
+    try:
+        thread.start()
+        deadline = time.monotonic() + 1.0
+        while not started and time.monotonic() < deadline:
+            time.sleep(0.005)
+        if not started:
+            raise AssertionError('flood did not start\n' + broker.tail())
+        time.sleep(0.03)
+        probe_started = time.monotonic()
+        probe = _connect_raw(broker.port, 'pr7-probe', 5)
+        probe_elapsed = time.monotonic() - probe_started
+        if probe_elapsed >= 0.1:
+            raise AssertionError('pr7-probe CONNACK in %.3fs' % probe_elapsed)
+        thread.join(2.0)
+        if thread.is_alive():
+            raise AssertionError('pr7-hog still open after 2s\n' + broker.tail())
+        error = done.get('error')
+        elapsed = done.get('elapsed', 99)
+        closed_errno = (errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED)
+        if isinstance(error, TimeoutError) or not isinstance(error, OSError) or (
+                getattr(error, 'errno', None) not in closed_errno and
+                not isinstance(error, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError))):
+            raise AssertionError('pr7-hog closed by %r after %.3fs\n%s' % (
+                error, elapsed, broker.tail()))
+        if elapsed > 1.5:
+            raise AssertionError('pr7-hog closed after %.3fs' % elapsed)
+        if broker.proc.poll() is not None:
+            raise AssertionError('broker exited\n' + broker.tail())
+    finally:
+        hog.close()
+        if probe is not None:
+            probe.close()
+        thread.join(2.0)
+        broker.close()
+
+
+def v311_oversize_still_closes(binary):
+    """3.1.1 没有 DISCONNECT，超大包仍应在 2 秒内关掉。"""
+    broker = Broker(binary, 1, 30, 10, max_packet_size=1024)
+    sock = _connect_raw(broker.port, 'pr7-v3', 4)
+    try:
+        started = time.monotonic()
+        closed = False
+        data = b''
+        try:
+            sock.sendall(_publish_64kib())
+        except OSError as error:
+            if isinstance(error, TimeoutError):
+                raise
+            closed = True
+        while not closed and time.monotonic() - started < 2.0:
+            try:
+                more = sock.recv(4096)
+            except TimeoutError:
+                continue
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+                closed = True
+                break
+            if not more:
+                closed = True
+                break
+            data += more
+            if data[:1] == b'\xe0':
+                raise AssertionError('v311 sent DISCONNECT %s' % data[:8].hex())
+        if not closed:
+            raise AssertionError('pr7-v3 still open after 2s\n' + broker.tail())
+        if data[:1] == b'\xe0':
+            raise AssertionError('v311 sent DISCONNECT %s' % data[:8].hex())
+    finally:
+        sock.close()
+        broker.close()
+
+
 def run(binary):
     for websocket in (False, True):
         truncated_field(binary, websocket)
@@ -292,7 +475,6 @@ def run(binary):
     large_packets(binary)
     takeover_deadline(binary)
     will_delay_clamped(binary)
-    print('PASS connection lifecycle', flush=True)
 
 
 def main():
@@ -300,6 +482,10 @@ def main():
     parser.add_argument('--broker', required=True)
     args = parser.parse_args()
     run(args.broker)
+    oversize_publish_gets_disconnect_not_rst(args.broker)
+    drain_is_bounded(args.broker)
+    v311_oversize_still_closes(args.broker)
+    print('PASS connection lifecycle', flush=True)
 
 
 if __name__ == '__main__':
