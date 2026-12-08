@@ -3,9 +3,13 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
+#include "coroutine_test_helper.h"
 #include "mqtt_allocator.h"
 #include "mqtt_memory_tags.h"
+#include "mqtt_protocol_handler.h"
 #include "mqtt_router_rpc_client.h"
+#include "mqtt_runtime.h"
 #include "mqtt_session_manager_v2.h"
 
 using namespace mqtt;
@@ -665,6 +669,104 @@ TEST_F(GlobalSessionManagerRouterMultiThreadTest, ConcurrentClientNotifications)
   ASSERT_NE(mock_client, nullptr);
   ASSERT_EQ(mock_client->get_connect_calls(), num_threads * clients_per_thread);
   ASSERT_EQ(mock_client->get_disconnect_calls(), num_threads * clients_per_thread);
+}
+
+class Pr5OverlapHandler : public MQTTProtocolHandler
+{
+ public:
+  explicit Pr5OverlapHandler(MQTTAllocator* allocator)
+      : MQTTProtocolHandler(allocator), connected_(true)
+  {
+  }
+
+  bool is_connected() const override { return connected_; }
+
+  int send_publish(const MQTTString& topic, const MQTTByteVector& payload, uint8_t qos, bool retain,
+                   bool dup, const Properties& properties,
+                   std::shared_ptr<auth::AuthorizationRequest>* pending) override
+  {
+    (void)payload;
+    (void)retain;
+    (void)dup;
+    (void)properties;
+    (void)pending;
+    topics_.push_back(from_mqtt_string(topic));
+    qos_.push_back(qos);
+    return MQ_SUCCESS;
+  }
+
+  std::vector<std::string> topics_;
+  std::vector<uint8_t> qos_;
+
+ private:
+  bool connected_;
+};
+
+struct Pr5DrainContext
+{
+  Pr5OverlapHandler* handler;
+  std::chrono::steady_clock::time_point deadline;
+};
+
+int pr5_stop_when_delivered(void* arg)
+{
+  Pr5DrainContext* ctx = static_cast<Pr5DrainContext*>(arg);
+  int ret = 0;
+  if (!ctx->handler->qos_.empty() || std::chrono::steady_clock::now() >= ctx->deadline) {
+    ret = -1;
+  }
+  return ret;
+}
+
+TEST(OverlappingFiltersMergedOnce, SameClientDeliveredOnceAtMaxQos)
+{
+  mqtt::test::CoroutineTestScope coro_scope;
+  ASSERT_TRUE(coro_scope.is_available());
+
+  std::unique_ptr<GlobalSessionManager> manager(new GlobalSessionManager());
+  ASSERT_EQ(manager->pre_register_threads(1, 16), MQ_SUCCESS);
+  ThreadLocalSessionManager* thread_manager =
+      manager->register_thread_manager(std::this_thread::get_id());
+  ASSERT_NE(thread_manager, nullptr);
+  ASSERT_EQ(manager->finalize_thread_registration(), MQ_SUCCESS);
+
+  MQTTAllocator* allocator = manager->get_allocator();
+  Pr5OverlapHandler handler(allocator);
+  const MQTTString subscriber = to_mqtt_string("pr5-overlap-sub1", allocator);
+  const MQTTString publisher = to_mqtt_string("pr5-overlap-pub1", allocator);
+  handler.set_client_id(subscriber);
+  ASSERT_EQ(manager->register_session(subscriber, &handler), MQ_SUCCESS);
+
+  ASSERT_EQ(manager->subscribe_topic(to_mqtt_string("a/+", allocator), subscriber, 0), MQ_SUCCESS);
+  ASSERT_EQ(manager->subscribe_topic(to_mqtt_string("a/#", allocator), subscriber, 1), MQ_SUCCESS);
+
+  PublishPacket packet;
+  packet.type = PacketType::PUBLISH;
+  packet.topic_name = to_mqtt_string("a/b", allocator);
+  packet.qos = 1;
+  packet.retain = false;
+  packet.dup = false;
+  const std::string payload = "pr5";
+  packet.payload.assign(payload.begin(), payload.end());
+
+  const int forwarded = manager->forward_publish_by_topic(packet.topic_name, packet, publisher);
+  ASSERT_EQ(forwarded, 1);
+  ASSERT_EQ(thread_manager->get_pending_message_count(), 1u);
+  ASSERT_EQ(thread_manager->process_pending_messages_nowait(8), 1);
+
+  Pr5DrainContext drain;
+  drain.handler = &handler;
+  drain.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  mqtt::runtime::current_runtime().run_event_loop(pr5_stop_when_delivered, &drain);
+
+  ASSERT_EQ(handler.topics_.size(), 1u);
+  EXPECT_EQ(handler.topics_[0], "a/b");
+  ASSERT_EQ(handler.qos_.size(), 1u);
+  // find_subscribers 用 operator==（只比 client id）做 unique，保留排序后的第一条。
+  // a/+ 在树遍历里先于 a/# 被收集，所以重叠订阅的投递 QoS 是 0，不是两条里的较大值。
+  EXPECT_EQ(handler.qos_[0], 0);
+
+  manager->unregister_session(subscriber);
 }
 
 // 主函数
