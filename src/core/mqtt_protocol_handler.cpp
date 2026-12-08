@@ -1269,6 +1269,7 @@ int MQTTProtocolHandler::handle_publish(PublishPacket* packet)
 {
   int ret = MQ_SUCCESS;
   bool auth_denied = false;
+  bool finished = false;
   auth::AuthResult auth_result = auth::AuthResult::INTERNAL_ERROR;
 
   if (nullptr == packet) {
@@ -1294,56 +1295,68 @@ int MQTTProtocolHandler::handle_publish(PublishPacket* packet)
     if (alias_reason != ReasonCode::Success) {
       LOG_WARN("Inbound topic alias rejected for client {}:{} reason 0x{:02x}", client_ip_.c_str(),
                client_port_, static_cast<uint8_t>(alias_reason));
-      return close_for_flow(alias_reason, MQ_ERR_FLOW_CLOSED);
+      ret = close_for_flow(alias_reason, MQ_ERR_FLOW_CLOSED);
+      finished = true;
     }
   }
 
-  if (MQ_SUCC(ret) && packet->topic_name.empty()) {
+  if (!finished && MQ_SUCC(ret) && packet->topic_name.empty()) {
     LOG_ERROR("Empty topic name from client {}:{}", client_ip_.c_str(), client_port_);
     ret = MQ_ERR_PUBLISH_TOPIC;
   }
 
-  if (MQ_SUCC(ret) && packet->qos > 2) {
+  if (!finished && MQ_SUCC(ret) && packet->qos > 2) {
     LOG_ERROR("Invalid QoS level: {} from client {}:{}", packet->qos, client_ip_.c_str(),
               client_port_);
-    return close_for_flow(ReasonCode::ProtocolError, MQ_ERR_FLOW_CLOSED);
+    ret = close_for_flow(ReasonCode::ProtocolError, MQ_ERR_FLOW_CLOSED);
+    finished = true;
   }
 
-  if (MQ_SUCC(ret) && (packet->qos == 1 || packet->qos == 2) && packet->packet_id == 0) {
-    return close_for_flow(ReasonCode::ProtocolError, MQ_ERR_FLOW_CLOSED);
+  if (!finished && MQ_SUCC(ret) && (packet->qos == 1 || packet->qos == 2) &&
+      packet->packet_id == 0) {
+    ret = close_for_flow(ReasonCode::ProtocolError, MQ_ERR_FLOW_CLOSED);
+    finished = true;
   }
 
-  sync_server_flow_limits();
-  if (MQ_SUCC(ret) && packet->retain && !effective_limits().retain_available) {
+  if (!finished) {
+    sync_server_flow_limits();
+  }
+  if (!finished && MQ_SUCC(ret) && packet->retain && !effective_limits().retain_available) {
     LOG_WARN("Client {}:{} published with retain while retain is disabled", client_ip_.c_str(),
              client_port_);
-    return close_for_flow(ReasonCode::RetainNotSupported, MQ_ERR_FLOW_CLOSED);
+    ret = close_for_flow(ReasonCode::RetainNotSupported, MQ_ERR_FLOW_CLOSED);
+    finished = true;
   }
 
-  if (MQ_SUCC(ret) && packet->qos > granted_qos_limit()) {
+  if (!finished && MQ_SUCC(ret) && packet->qos > granted_qos_limit()) {
     LOG_WARN("PUBLISH QoS {} exceeds maximum {} from client {}:{}", packet->qos, granted_qos_limit(),
              client_ip_.c_str(), client_port_);
-    return close_for_flow(ReasonCode::QoSNotSupported, MQ_ERR_FLOW_CLOSED);
+    ret = close_for_flow(ReasonCode::QoSNotSupported, MQ_ERR_FLOW_CLOSED);
+    finished = true;
   }
 
   bool qos2_tracked = false;
-  if (MQ_SUCC(ret) && packet->qos == 2) {
+  if (!finished && MQ_SUCC(ret) && packet->qos == 2) {
     switch (flow_.admit_qos2(packet->packet_id)) {
       case ConnectionFlow::Qos2Admit::Duplicate:
         LOG_DEBUG("Duplicate QoS 2 PUBLISH {} from client {}:{}, resending PUBREC",
                   packet->packet_id, client_ip_.c_str(), client_port_);
-        return send_pubrec(packet->packet_id, ReasonCode::Success);
+        ret = send_pubrec(packet->packet_id, ReasonCode::Success);
+        finished = true;
+        break;
       case ConnectionFlow::Qos2Admit::Exceeded:
         LOG_WARN("Inbound receive maximum {} exceeded by client {}:{}", flow_.server_receive_maximum(),
                  client_ip_.c_str(), client_port_);
-        return close_for_flow(ReasonCode::ReceiveMaximumExceeded, MQ_ERR_FLOW_CLOSED);
+        ret = close_for_flow(ReasonCode::ReceiveMaximumExceeded, MQ_ERR_FLOW_CLOSED);
+        finished = true;
+        break;
       case ConnectionFlow::Qos2Admit::Forward:
         qos2_tracked = true;
         break;
     }
   }
 
-  if (MQ_SUCC(ret) && auth_manager_ && current_auth_context_) {
+  if (!finished && MQ_SUCC(ret) && auth_manager_ && current_auth_context_) {
     (void)auth_manager_->check_publish(*current_auth_context_, packet->topic_name, packet->payload, auth_result);
 
     if (auth::AuthResult::SUCCESS != auth_result) {
@@ -1373,7 +1386,7 @@ int MQTTProtocolHandler::handle_publish(PublishPacket* packet)
     }
   }
 
-  if (MQ_SUCC(ret) && !auth_denied) {
+  if (!finished && MQ_SUCC(ret) && !auth_denied) {
     LOG_DEBUG("Successfully processed PUBLISH from client {}:{} (payload size: {})",
               client_ip_.c_str(), client_port_, packet->payload.size());
 
@@ -1386,21 +1399,27 @@ int MQTTProtocolHandler::handle_publish(PublishPacket* packet)
       } else {
         LOG_WARN("Failed to forward PUBLISH message to subscribers for topic: {}, error: {}",
                  from_mqtt_string(packet->topic_name), forward_ret);
-        if (forward_ret == MQ_ERR_PUBLISH_QUOTA && negotiated_protocol_version_ >= 5 && packet->qos == 1)
-          return send_puback(packet->packet_id, ReasonCode::QuotaExceeded);
-        // No positive acknowledgement before the durable transaction commits.
-        if (socket_)
-          socket_->close();
-        return forward_ret;
+        if (forward_ret == MQ_ERR_PUBLISH_QUOTA && negotiated_protocol_version_ >= 5 &&
+            packet->qos == 1) {
+          ret = send_puback(packet->packet_id, ReasonCode::QuotaExceeded);
+          finished = true;
+        } else {
+          // No positive acknowledgement before the durable transaction commits.
+          if (socket_) {
+            socket_->close();
+          }
+          ret = forward_ret;
+          finished = true;
+        }
       }
     } else {
       LOG_WARN("Session manager not available, cannot forward PUBLISH message for topic: {}",
                from_mqtt_string(packet->topic_name));
     }
 
-    if (1 == packet->qos) {
+    if (!finished && 1 == packet->qos) {
       ret = send_puback(packet->packet_id, ReasonCode::Success);
-    } else if (2 == packet->qos) {
+    } else if (!finished && 2 == packet->qos) {
       ret = send_pubrec(packet->packet_id, ReasonCode::Success);
     }
   }

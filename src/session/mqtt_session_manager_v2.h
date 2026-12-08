@@ -767,6 +767,29 @@ class GlobalSessionManager
   void rollback_retained(const std::string& topic, bool had_previous, const RetainedCopy& previous,
                          const SharedMessageContent* installed);
   void restore_retained_messages();
+
+  struct PlannedDelivery
+  {
+    MQTTString client_id;
+    uint8_t qos = 0;
+    bool retain = false;
+    uint8_t subscription_qos = 0;
+  };
+
+  static std::vector<PlannedDelivery> plan_subscription_deliveries(
+      const std::vector<SubscriberInfo>& subscribers, const std::string& sender_id,
+      uint8_t message_qos, bool message_retain, bool implicit_no_local);
+  int publish_retained_and_durable(const MQTTString& topic, const PublishPacket& packet,
+                                   const MQTTString& sender_client_id, const std::string& sender_id,
+                                   bool expired_now, std::vector<std::string>& persisted_targets,
+                                   size_t& persisted_count, std::vector<PlannedDelivery>& planned,
+                                   int& lookup, bool& planned_ready);
+  int plan_live_targets(const MQTTString& topic, const std::string& sender_id, uint8_t message_qos,
+                        bool message_retain, std::vector<PlannedDelivery>& planned, int& lookup);
+  int fanout_live_targets(const MQTTString& topic, const PublishPacket& packet,
+                          const MQTTString& sender_client_id,
+                          const std::vector<std::string>& persisted_targets, size_t persisted_count,
+                          const std::vector<PlannedDelivery>& planned, int& forwarded_count);
 };
 
 // 单例访问
