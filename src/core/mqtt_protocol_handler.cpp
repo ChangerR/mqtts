@@ -1265,6 +1265,43 @@ InboundTopicAliases::Result MQTTProtocolHandler::apply_inbound_topic_alias(Publi
   return ret;
 }
 
+ReasonCode MQTTProtocolHandler::decide_publish_ack(int forward_ret, const FanoutResult& fanout,
+                                                   uint8_t qos, bool& close_connection) const
+{
+  ReasonCode reason = ReasonCode::Success;
+  close_connection = false;
+  const bool v5 = negotiated_protocol_version_ >= 5;
+  const bool all_quota_rejected = fanout.matched > 0 && fanout.accepted == 0 &&
+                                  fanout.rejected_quota > 0 && !fanout.durable_accepted;
+  const bool quota_disconnect = effective_limits().v3_quota_exceeded_action == "disconnect";
+  if (forward_ret < 0) {
+    if (forward_ret == MQ_ERR_PUBLISH_QUOTA && v5 && (qos == 1 || qos == 2)) {
+      reason = ReasonCode::QuotaExceeded;
+      if (session_manager_) {
+        session_manager_->note_publish_quota_nack();
+      }
+    } else {
+      close_connection = true;
+    }
+  } else if (qos == 0) {
+    if (!v5 && all_quota_rejected && quota_disconnect) {
+      close_connection = true;
+    }
+  } else if (all_quota_rejected) {
+    if (v5) {
+      reason = ReasonCode::QuotaExceeded;
+      if (session_manager_) {
+        session_manager_->note_publish_quota_nack();
+      }
+    } else if (quota_disconnect) {
+      close_connection = true;
+    } else if (session_manager_) {
+      session_manager_->note_publish_quota_acked_v3();
+    }
+  }
+  return reason;
+}
+
 int MQTTProtocolHandler::handle_publish(PublishPacket* packet)
 {
   int ret = MQ_SUCCESS;
@@ -1390,27 +1427,30 @@ int MQTTProtocolHandler::handle_publish(PublishPacket* packet)
     LOG_DEBUG("Successfully processed PUBLISH from client {}:{} (payload size: {})",
               client_ip_.c_str(), client_port_, packet->payload.size());
 
+    ReasonCode ack_reason = ReasonCode::Success;
     if (session_manager_) {
-      int forward_ret =
-          session_manager_->forward_publish_via_router(packet->topic_name, *packet, client_id_);
+      FanoutResult fanout;
+      int forward_ret = session_manager_->forward_publish_via_router(packet->topic_name, *packet,
+                                                                     client_id_, fanout);
       if (forward_ret >= 0) {
         LOG_DEBUG("Successfully forwarded PUBLISH message to {} subscribers for topic: {}",
                   forward_ret, from_mqtt_string(packet->topic_name));
       } else {
         LOG_WARN("Failed to forward PUBLISH message to subscribers for topic: {}, error: {}",
                  from_mqtt_string(packet->topic_name), forward_ret);
-        if (forward_ret == MQ_ERR_PUBLISH_QUOTA && negotiated_protocol_version_ >= 5 &&
-            packet->qos == 1) {
-          ret = send_puback(packet->packet_id, ReasonCode::QuotaExceeded);
-          finished = true;
-        } else {
-          // No positive acknowledgement before the durable transaction commits.
-          if (socket_) {
-            socket_->close();
-          }
-          ret = forward_ret;
-          finished = true;
+      }
+      bool close_connection = false;
+      ack_reason = decide_publish_ack(forward_ret, fanout, packet->qos, close_connection);
+      if (close_connection) {
+        // No positive acknowledgement before the durable transaction commits.
+        if (socket_) {
+          socket_->close();
         }
+        ret = forward_ret < 0 ? forward_ret : MQ_ERR_PUBLISH_QUOTA;
+        finished = true;
+      } else if (ack_reason == ReasonCode::QuotaExceeded && packet->qos == 2 && qos2_tracked) {
+        release_inbound_qos2(packet->packet_id);
+        qos2_tracked = false;
       }
     } else {
       LOG_WARN("Session manager not available, cannot forward PUBLISH message for topic: {}",
@@ -1418,9 +1458,9 @@ int MQTTProtocolHandler::handle_publish(PublishPacket* packet)
     }
 
     if (!finished && 1 == packet->qos) {
-      ret = send_puback(packet->packet_id, ReasonCode::Success);
+      ret = send_puback(packet->packet_id, ack_reason);
     } else if (!finished && 2 == packet->qos) {
-      ret = send_pubrec(packet->packet_id, ReasonCode::Success);
+      ret = send_pubrec(packet->packet_id, ack_reason);
     }
   }
 

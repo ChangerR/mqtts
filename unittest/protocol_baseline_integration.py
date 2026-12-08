@@ -50,7 +50,7 @@ class Broker:
                  max_packet_size=1048576, receive_maximum=65535, max_qos=2, monitor=False,
                  implicit_no_local=False, wildcard_subscription_available=True,
                  topic_alias_maximum=None, auth=None, retain_available=True, persistence=False,
-                 retain=None):
+                 retain=None, mqtt_overrides=None):
         self.root = Path(tempfile.mkdtemp(prefix='mqtts-p02-'))
         with socket.socket() as probe:
             probe.bind(('127.0.0.1', 0))
@@ -89,6 +89,8 @@ class Broker:
                 config['persistence'].update(persistence)
         if retain is not None:
             config['retain'] = retain
+        if mqtt_overrides:
+            config['mqtt'].update(mqtt_overrides)
         (self.root / 'config.json').write_text(json.dumps(config))
         self.log = (self.root / 'broker.log').open('a+')
         self.proc = subprocess.Popen(
