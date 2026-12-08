@@ -28,6 +28,14 @@
 
 namespace mqtt {
 
+// 在 [data, data+len) 里识别一个 MQTT 包。
+// MQ_SUCCESS 且 packet_size > 0：完整包。packet_size == 0：字节不够（Remaining Length
+// 尚未解出时 header_size 为 0；已解出则 header_size 与 remaining_length 仍有效）。
+// MQ_ERR_PACKET_TOO_LARGE：Remaining Length 已解出，且 header + remaining 超过 limit。
+// MQ_ERR_PACKET_INVALID：Remaining Length 的第 4 个字节仍带续位。
+int frame_packet(const uint8_t* data, size_t len, size_t limit, size_t& packet_size,
+                 size_t& header_size, uint32_t& remaining_length);
+
 // Cooperative scheduling for live (non-durable) fanout on a libco event thread.
 // process_loop yields every kProcessLoopYieldEveryPackets complete packets so
 // send-worker coroutines and eventloop_callback can run when a publisher socket
@@ -173,9 +181,9 @@ class MQTTProtocolHandler
 
  private:
   // Buffer management
-  int ensure_buffer_size(size_t needed_size);
-  int read_packet();
-  int parse_packet();
+  int prepare_read_space(size_t needed_total);
+  int fill_read_buffer();
+  int parse_packet(size_t packet_size);
   int process_loop();
   int deliver_publish(const MQTTString& topic, const MQTTByteVector& payload, uint8_t qos,
                       bool retain, bool dup, const Properties& properties,
@@ -188,24 +196,15 @@ class MQTTProtocolHandler
   int send_parts_with_lock(const uint8_t* head, size_t head_size, const uint8_t* body,
                            size_t body_size, int timeout_ms = 5000);
 
-  // Packet reading state
-  enum class ReadState {
-    READ_HEADER,     // Reading packet type
-    READ_REMAINING,  // Reading remaining length
-    READ_PAYLOAD     // Reading packet payload
-  };
-
-  // Buffer management
+  // 仅属主线程访问。未解析数据是 [read_begin_, read_end_)。
   char* buffer_;
   size_t current_buffer_size_;
-  size_t bytes_read_;
-  size_t bytes_needed_;
+  size_t read_begin_;
+  size_t read_end_;
 
-  // Packet reading state
-  ReadState state_;
   uint8_t packet_type_;
   uint32_t remaining_length_;
-  size_t header_size_;  // header + remaining length字段的总大小
+  size_t header_size_;
 
   // Session state
   MQTTSocket* socket_;

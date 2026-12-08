@@ -18,7 +18,10 @@
 #include <sys/socket.h>
 namespace mqtt {
 
-static const size_t INITIAL_BUFFER_SIZE = 1024;
+static const size_t kInitialReadBufferSize = 4096;
+static const size_t kReadBufferKeepSize = 16384;
+static const size_t kMaxRecvChunk = 65536;
+static const size_t kReadCompactTailBytes = 512;
 
 namespace {
 static bool is_supported_protocol_name_version(const MQTTString& protocol_name,
@@ -35,14 +38,62 @@ static bool is_supported_protocol_name_version(const MQTTString& protocol_name,
   }
   return ret;
 }
+void yield_inbound_read(MQTTSocket* socket)
+{
+  if (socket && socket->is_connected()) {
+    (void)mqtt::runtime::current_runtime().wait(socket->get_fd(), POLLIN | POLLOUT, 1);
+  }
+}
 }  // namespace
+
+int frame_packet(const uint8_t* data, size_t len, size_t limit, size_t& packet_size,
+                 size_t& header_size, uint32_t& remaining_length)
+{
+  int ret = MQ_SUCCESS;
+  packet_size = 0;
+  header_size = 0;
+  remaining_length = 0;
+
+  if (len == 0 || data == NULL) {
+    ret = MQ_SUCCESS;
+  } else {
+    size_t index = 1;
+    uint32_t value = 0;
+    uint32_t multiplier = 1;
+    bool decoded = false;
+    size_t length_bytes = 0;
+    while (index < len && length_bytes < 4 && !decoded && MQ_SUCC(ret)) {
+      const uint8_t byte = data[index];
+      ++index;
+      ++length_bytes;
+      value += static_cast<uint32_t>(byte & 0x7F) * multiplier;
+      if ((byte & 0x80) == 0) {
+        decoded = true;
+      } else if (length_bytes >= 4) {
+        ret = MQ_ERR_PACKET_INVALID;
+      } else {
+        multiplier <<= 7;
+      }
+    }
+    if (MQ_SUCC(ret) && decoded) {
+      header_size = 1 + length_bytes;
+      remaining_length = value;
+      if (remaining_length > limit || header_size > limit ||
+          header_size > limit - remaining_length) {
+        ret = MQ_ERR_PACKET_TOO_LARGE;
+      } else if (len >= header_size + remaining_length) {
+        packet_size = header_size + remaining_length;
+      }
+    }
+  }
+  return ret;
+}
 
 MQTTProtocolHandler::MQTTProtocolHandler(MQTTAllocator* allocator)
     : buffer_(nullptr),
       current_buffer_size_(0),
-      bytes_read_(0),
-      bytes_needed_(1),
-      state_(ReadState::READ_HEADER),
+      read_begin_(0),
+      read_end_(0),
       packet_type_(0),
       remaining_length_(0),
       header_size_(0),
@@ -77,11 +128,11 @@ MQTTProtocolHandler::MQTTProtocolHandler(MQTTAllocator* allocator)
       client_keep_alive_(0),
       client_requested_session_expiry_(false)
 {
-  buffer_ = (char*)allocator_->allocate(INITIAL_BUFFER_SIZE);
+  buffer_ = (char*)allocator_->allocate(kInitialReadBufferSize);
   if (!buffer_) {
     LOG_ERROR("Failed to allocate initial buffer");
   } else {
-    current_buffer_size_ = INITIAL_BUFFER_SIZE;
+    current_buffer_size_ = kInitialReadBufferSize;
 
     parser_ = new (allocator_->allocate(sizeof(MQTTParser))) MQTTParser(allocator_);
     if (parser_) {
@@ -137,6 +188,8 @@ int MQTTProtocolHandler::init(MQTTSocket* socket, const std::string& client_ip, 
       socket_ = socket;
       client_ip_ = to_mqtt_string(client_ip, allocator_);
       client_port_ = client_port;
+      read_begin_ = 0;
+      read_end_ = 0;
     } catch (const std::exception& e) {
       LOG_ERROR("Failed to initialize protocol handler: {}", e.what());
       ret = MQ_ERR_INTERNAL;
@@ -205,63 +258,84 @@ int MQTTProtocolHandler::process_loop()
       break;
     }
 
-    // Ensure buffer has enough space
-    ret = ensure_buffer_size(bytes_needed_);
-    if (ret != 0) {
-      break;
-    }
-
-    // Read packet data
-    ret = read_packet();
-    if (takeover_pending_.load(std::memory_order_acquire)) {
-      ret = MQ_ERR_SESSION;
-      break;
-    }
-    if (ret == MQ_ERR_SOCKET_TIMEOUT) {
-      if (!watch_.connect_complete()) {
-        if (session_manager_) {
-          session_manager_->note_connect_timeout();
-        }
-        LOG_INFO("CONNECT timeout, closing client {}:{} without a response", client_ip_.c_str(),
-                 client_port_);
+    size_t packet_size = 0;
+    size_t framed_header = 0;
+    uint32_t framed_remaining = 0;
+    const size_t available = read_end_ - read_begin_;
+    ret = frame_packet(reinterpret_cast<const uint8_t*>(buffer_ + read_begin_), available,
+                       inbound_packet_limit(), packet_size, framed_header, framed_remaining);
+    if (ret != MQ_SUCCESS) {
+      // 同一轮已经入队、尚未让出的投递要先交给发送协程，再关连接。
+      if (packets_since_yield > 0) {
+        yield_inbound_read(socket_);
+      }
+      if (ret == MQ_ERR_PACKET_TOO_LARGE) {
+        LOG_ERROR("Packet too large from client {}:{} (size: {}, max: {})", client_ip_.c_str(),
+                  client_port_, framed_header + static_cast<size_t>(framed_remaining),
+                  static_cast<size_t>(inbound_packet_limit()));
+        ret = close_for_flow(ReasonCode::PacketTooLarge, ret);
+      } else if (ret == MQ_ERR_PACKET_INVALID) {
+        LOG_ERROR("Invalid remaining length from client {}:{}", client_ip_.c_str(), client_port_);
+        ret = fail_protocol(ReasonCode::MalformedPacket, ret);
       } else {
-        if (session_manager_) {
-          session_manager_->note_keepalive_timeout();
-        }
-        LOG_INFO("Keep alive timeout for client {}:{}", client_ip_.c_str(), client_port_);
-        if (negotiated_protocol_version_ >= 5 && socket_ && socket_->is_connected()) {
-          (void)send_disconnect(ReasonCode::KeepAliveTimeout);
-        }
+        LOG_ERROR("Failed to read packet from client {}:{}, error: {}", client_ip_.c_str(),
+                  client_port_, mqtt_error_string(ret));
       }
       break;
-    }
-    if (ret == MQ_ERR_PACKET_TOO_LARGE) {
-      ret = close_for_flow(ReasonCode::PacketTooLarge, ret);
-      break;
-    }
-    if (ret == MQ_ERR_PACKET_INVALID) {
-      ret = fail_protocol(ReasonCode::MalformedPacket, ret);
-      break;
-    }
-    if (ret == MQ_ERR_PACKET_TYPE || ret == MQ_ERR_PROTOCOL) {
-      ret = fail_protocol(ReasonCode::ProtocolError, ret);
-      break;
-    }
-    if (ret != 0) {
-      LOG_ERROR("Failed to read packet from client {}:{}, error: {}", client_ip_.c_str(),
-                client_port_, mqtt_error_string(ret));
-      break;
-    }
-
-    // Parse packet if complete
-    if (state_ == ReadState::READ_PAYLOAD && bytes_read_ >= header_size_ + remaining_length_) {
-      ret = parse_packet();
+    } else if (packet_size == 0) {
+      const size_t needed = framed_header > 0 ? framed_header + framed_remaining : available + 1;
+      ret = prepare_read_space(needed);
+      if (ret == MQ_SUCCESS) {
+        ret = fill_read_buffer();
+        if (takeover_pending_.load(std::memory_order_acquire)) {
+          ret = MQ_ERR_SESSION;
+        } else if (ret == MQ_ERR_SOCKET_TIMEOUT) {
+          if (!watch_.connect_complete()) {
+            if (session_manager_) {
+              session_manager_->note_connect_timeout();
+            }
+            LOG_INFO("CONNECT timeout, closing client {}:{} without a response", client_ip_.c_str(),
+                     client_port_);
+          } else {
+            if (session_manager_) {
+              session_manager_->note_keepalive_timeout();
+            }
+            LOG_INFO("Keep alive timeout for client {}:{}", client_ip_.c_str(), client_port_);
+            if (negotiated_protocol_version_ >= 5 && socket_ && socket_->is_connected()) {
+              (void)send_disconnect(ReasonCode::KeepAliveTimeout);
+            }
+          }
+        } else if (ret == MQ_ERR_PACKET_TOO_LARGE) {
+          ret = close_for_flow(ReasonCode::PacketTooLarge, ret);
+        } else if (ret == MQ_ERR_PACKET_INVALID) {
+          ret = fail_protocol(ReasonCode::MalformedPacket, ret);
+        } else if (ret == MQ_ERR_PACKET_TYPE || ret == MQ_ERR_PROTOCOL) {
+          ret = fail_protocol(ReasonCode::ProtocolError, ret);
+        } else if (ret != MQ_SUCCESS) {
+          LOG_ERROR("Failed to read packet from client {}:{}, error: {}", client_ip_.c_str(),
+                    client_port_, mqtt_error_string(ret));
+        }
+      }
+      if (ret != MQ_SUCCESS) {
+        break;
+      }
+      continue;
+    } else {
+      header_size_ = framed_header;
+      remaining_length_ = framed_remaining;
+      ret = parse_packet(packet_size);
       if (ret == MQ_ERR_PACKET_INVALID) {
+        if (packets_since_yield > 0) {
+          yield_inbound_read(socket_);
+        }
         ret = fail_protocol(ReasonCode::MalformedPacket, ret);
         break;
       }
       if (ret == MQ_ERR_PACKET_TYPE || ret == MQ_ERR_PROTOCOL ||
           ret == MQ_ERR_SESSION_NOT_CONNECTED) {
+        if (packets_since_yield > 0) {
+          yield_inbound_read(socket_);
+        }
         ret = fail_protocol(ReasonCode::ProtocolError, MQ_ERR_PROTOCOL);
         break;
       }
@@ -270,41 +344,13 @@ int MQTTProtocolHandler::process_loop()
         break;
       }
       if (ret != 0) {
-        state_ = ReadState::READ_HEADER;
-        bytes_needed_ = 1;
-        bytes_read_ = 0;
-        remaining_length_ = 0;
-        header_size_ = 0;
-        continue;
+        break;
       }
-
-      // 处理完一个完整的包后,将剩余的字节移动到缓冲区开头
-      size_t packet_size = bytes_read_;  // 当前包的总大小
-      // 注意：在READ_PAYLOAD状态完成时，bytes_read_包含了整个包
-      // 因此packet_size就是bytes_read_本身
-
-      // 由于我们是逐字节读取的，通常不会有剩余数据
-      // 但为了健壮性，还是保留这个逻辑
-      bytes_read_ = 0;
-
-      // 重置状态为读取下一个包头
-      state_ = ReadState::READ_HEADER;
-      bytes_needed_ = 1;
-      remaining_length_ = 0;  // 重置remaining length
-      header_size_ = 0;       // 重置header_size_
-
-      // Socket recv only yields on EAGAIN. A publisher that keeps the socket
-      // readable would otherwise monopolize this event thread, so the drain
-      // callback and send-worker coroutines never run and live fanout starves.
-      // Wait on the same fd (level-triggered) so a still-busy socket resumes
-      // immediately after other coroutines and eventloop_callback run.
+      // recv 只在 EAGAIN 时让出。缓冲里还能拆包时不能只等 POLLIN，否则没有新数据会空等 1 ms。
+      // 套接字通常可写，带上 POLLOUT 让下一轮 epoll 马上返回；发送协程用的是复制出来的 fd。
       if (++packets_since_yield >= kProcessLoopYieldEveryPackets) {
         packets_since_yield = 0;
-        if (socket_ && socket_->is_connected()) {
-          // The return value is ignored on purpose: POLLHUP and recv errors
-          // are handled by the next read_packet()/recv().
-          (void)mqtt::runtime::current_runtime().wait_readable(socket_->get_fd(), 1);
-        }
+        yield_inbound_read(socket_);
       }
     }
   }
@@ -344,34 +390,43 @@ int MQTTProtocolHandler::process()
   return ret;
 }
 
-int MQTTProtocolHandler::ensure_buffer_size(size_t needed_size)
+int MQTTProtocolHandler::prepare_read_space(size_t needed)
 {
   int ret = MQ_SUCCESS;
   const size_t limit = inbound_packet_limit();
-  if (needed_size > limit || bytes_read_ > limit || bytes_read_ > limit - needed_size) {
+  if (needed > limit) {
     LOG_ERROR("Packet exceeds {} byte limit from client {}:{}", limit, client_ip_.c_str(),
               client_port_);
     ret = MQ_ERR_PACKET_TOO_LARGE;
-  } else if (bytes_read_ + needed_size > current_buffer_size_) {
-    // Remaining Length reveals the complete body size at once. It may need
-    // more than a single doubling even when it is well below the packet cap.
-    const size_t capped = std::max(limit, current_buffer_size_);
-    const size_t new_size = std::max(bytes_read_ + needed_size,
-                                    std::min(current_buffer_size_ * 2, capped));
-
-    char* new_buffer = (char*)allocator_->allocate(new_size);
-    if (!new_buffer) {
-      LOG_ERROR("Failed to resize buffer for client {}:{} (new size: {})", client_ip_.c_str(),
-                client_port_, new_size);
-      ret = MQ_ERR_MEMORY_ALLOC;
-    } else {
-      memcpy(new_buffer, buffer_, bytes_read_);
-      allocator_->deallocate(buffer_, current_buffer_size_);
-      buffer_ = new_buffer;
-      current_buffer_size_ = new_size;
-
-      LOG_DEBUG("Buffer resized to {} bytes for client {}:{}", new_size, client_ip_.c_str(),
-                client_port_);
+  } else {
+    const size_t tail_free = current_buffer_size_ - read_end_;
+    if (read_begin_ > 0 &&
+        (read_begin_ + needed > current_buffer_size_ || tail_free < kReadCompactTailBytes)) {
+      const size_t unread = read_end_ - read_begin_;
+      if (unread > 0) {
+        memmove(buffer_, buffer_ + read_begin_, unread);
+      }
+      read_begin_ = 0;
+      read_end_ = unread;
+    }
+    if (MQ_SUCC(ret) && needed > current_buffer_size_) {
+      const size_t capped = std::max(limit, current_buffer_size_);
+      const size_t new_size = std::max(needed, std::min(current_buffer_size_ * 2, capped));
+      char* new_buffer = static_cast<char*>(allocator_->allocate(new_size));
+      if (!new_buffer) {
+        LOG_ERROR("Failed to resize buffer for client {}:{} (new size: {})", client_ip_.c_str(),
+                  client_port_, new_size);
+        ret = MQ_ERR_MEMORY_ALLOC;
+      } else {
+        if (read_end_ > 0) {
+          memcpy(new_buffer, buffer_, read_end_);
+        }
+        allocator_->deallocate(buffer_, current_buffer_size_);
+        buffer_ = new_buffer;
+        current_buffer_size_ = new_size;
+        LOG_DEBUG("Buffer resized to {} bytes for client {}:{}", new_size, client_ip_.c_str(),
+                  client_port_);
+      }
     }
   }
   return ret;
@@ -379,102 +434,52 @@ int MQTTProtocolHandler::ensure_buffer_size(size_t needed_size)
 
 void MQTTProtocolHandler::release_grown_read_buffer()
 {
-  // A parsed packet owns copies of everything it needs. Dropping a grown read
-  // buffer keeps one large packet from being held twice while it is handled.
-  if (!(current_buffer_size_ <= INITIAL_BUFFER_SIZE ||
-        bytes_read_ != header_size_ + remaining_length_)) {
-    char* fresh = static_cast<char*>(allocator_->allocate(INITIAL_BUFFER_SIZE));
+  const size_t unread = read_end_ - read_begin_;
+  if (current_buffer_size_ > kReadBufferKeepSize && unread <= kInitialReadBufferSize) {
+    char* fresh = static_cast<char*>(allocator_->allocate(kInitialReadBufferSize));
     if (fresh) {
+      if (unread > 0) {
+        memcpy(fresh, buffer_ + read_begin_, unread);
+      }
       allocator_->deallocate(buffer_, current_buffer_size_);
       buffer_ = fresh;
-      current_buffer_size_ = INITIAL_BUFFER_SIZE;
+      current_buffer_size_ = kInitialReadBufferSize;
+      read_begin_ = 0;
+      read_end_ = unread;
     }
   }
 }
 
-int MQTTProtocolHandler::read_packet()
+int MQTTProtocolHandler::fill_read_buffer()
 {
   int ret = MQ_SUCCESS;
-
   if (!socket_->is_connected()) {
     LOG_WARN("Client {}:{} disconnected", client_ip_.c_str(), client_port_);
     ret = MQ_ERR_SOCKET;
   } else {
-    // 截止时间到了就返回，不再忽略等待结果。
-    int len = bytes_needed_;
-    ret = socket_->recv(buffer_ + bytes_read_, len, watch_.recv_deadline_ms());
-    if (MQ_FAIL(ret)) {
-      if (ret == MQ_ERR_SOCKET_RECV) {
-        LOG_WARN("Client {}:{} recv error, closing connection", client_ip_.c_str(), client_port_);
-      } else {
-        LOG_WARN("Client {}:{} disconnected unexpectedly", client_ip_.c_str(), client_port_);
-      }
-    } else if (len == 0) {
-      LOG_WARN("Client {}:{} closed connection", client_ip_.c_str(), client_port_);
-      ret = MQ_ERR_SOCKET;
+    size_t chunk = current_buffer_size_ - read_end_;
+    if (chunk > kMaxRecvChunk) {
+      chunk = kMaxRecvChunk;
+    }
+    int len = static_cast<int>(chunk);
+    if (len <= 0) {
+      ret = MQ_ERR_MEMORY_ALLOC;
     } else {
-      bytes_read_ += len;
-
-      switch (state_) {
-        case ReadState::READ_HEADER: {
-          if (bytes_read_ >= 1) {
-            packet_type_ = buffer_[0] & 0xF0;
-            state_ = ReadState::READ_REMAINING;
-            bytes_needed_ = 1;
-          } else {
-            bytes_needed_ = 1 - bytes_read_;
-          }
-          break;
+      ret = socket_->recv(buffer_ + read_end_, len, watch_.recv_deadline_ms());
+      if (MQ_FAIL(ret)) {
+        if (ret == MQ_ERR_SOCKET_RECV) {
+          LOG_WARN("Client {}:{} recv error, closing connection", client_ip_.c_str(), client_port_);
+        } else {
+          LOG_WARN("Client {}:{} disconnected unexpectedly", client_ip_.c_str(), client_port_);
         }
-
-        case ReadState::READ_REMAINING: {
-          if (bytes_read_ > 1) {
-            int remaining_length_index = bytes_read_ - 1 - 1;
-            uint8_t byte = buffer_[bytes_read_ - 1];
-
-            if (remaining_length_index == 0) {
-              remaining_length_ = 0;
-            }
-
-            remaining_length_ += (byte & 0x7F) * (1 << (7 * remaining_length_index));
-
-            if ((byte & 0x80) == 0) {
-              const size_t limit = inbound_packet_limit();
-              if (remaining_length_ > limit || bytes_read_ > limit ||
-                  bytes_read_ > limit - remaining_length_) {
-                LOG_ERROR("Packet too large from client {}:{} (size: {}, max: {})",
-                          client_ip_.c_str(), client_port_,
-                          static_cast<size_t>(remaining_length_) + bytes_read_, limit);
-                ret = MQ_ERR_PACKET_TOO_LARGE;
-              } else {
-                header_size_ = bytes_read_;
-                state_ = ReadState::READ_PAYLOAD;
-                bytes_needed_ = remaining_length_;
-              }
-            } else if (remaining_length_index >= 3) {
-              LOG_ERROR("Invalid remaining length from client {}:{}", client_ip_.c_str(),
-                        client_port_);
-              ret = MQ_ERR_PACKET_INVALID;
-            } else {
-              bytes_needed_ = 1;
-            }
-          } else {
-            bytes_needed_ = 1;
-          }
-          break;
-        }
-
-        case ReadState::READ_PAYLOAD: {
-          size_t payload_read = bytes_read_ - header_size_;
-          if (payload_read < remaining_length_) {
-            bytes_needed_ = remaining_length_ - payload_read;
-          }
-          break;
-        }
+      } else if (len == 0) {
+        LOG_WARN("Client {}:{} closed connection", client_ip_.c_str(), client_port_);
+        ret = MQ_ERR_SOCKET;
+      } else {
+        read_end_ += static_cast<size_t>(len);
       }
     }
   }
-
   return ret;
 }
 
@@ -700,21 +705,23 @@ class ParsedPacketGuard
 };
 }  // namespace
 
-int MQTTProtocolHandler::parse_packet()
+int MQTTProtocolHandler::parse_packet(size_t packet_size)
 {
   int ret = MQ_SUCCESS;
   if (session_manager_) {
-    session_manager_->note_bytes_received(bytes_read_);
+    session_manager_->note_bytes_received(packet_size);
   }
 
   Packet* packet = nullptr;
+  packet_type_ = static_cast<uint8_t>(buffer_[read_begin_]) & 0xF0;
   LOG_DEBUG("Parsing packet from client {}:{}, type: 0x{:02x}, size: {}", client_ip_.c_str(),
-            client_port_, packet_type_, bytes_read_);
+            client_port_, packet_type_, packet_size);
 
-  ret = parser_->parse_packet(reinterpret_cast<const uint8_t*>(buffer_), bytes_read_, &packet);
+  ret = parser_->parse_packet(reinterpret_cast<const uint8_t*>(buffer_ + read_begin_), packet_size,
+                              &packet);
   if (ret != 0) {
     LOG_ERROR("Failed to parse MQTT packet from client {}:{}, {}, error: {}", client_ip_.c_str(),
-              client_port_, bytes_read_, mqtt_error_string(ret));
+              client_port_, packet_size, mqtt_error_string(ret));
     if (ret != MQ_ERR_PACKET_TYPE && ret != MQ_ERR_PROTOCOL && ret != MQ_ERR_MEMORY_ALLOC) {
       ret = MQ_ERR_PACKET_INVALID;
     }
@@ -725,6 +732,11 @@ int MQTTProtocolHandler::parse_packet()
     LOG_DEBUG("Successfully parsed packet type: 0x{:02x} from client {}:{}",
               static_cast<uint8_t>(packet->type), client_ip_.c_str(), client_port_);
 
+    read_begin_ += packet_size;
+    if (read_begin_ == read_end_) {
+      read_begin_ = 0;
+      read_end_ = 0;
+    }
     release_grown_read_buffer();
 
     // The guard also runs when a handler throws std::bad_alloc on the connection budget.
@@ -839,12 +851,6 @@ int MQTTProtocolHandler::parse_packet()
       LOG_DEBUG("Successfully handled packet type: 0x{:02x} from client {}:{}",
                 static_cast<uint8_t>(packet_type_), client_ip_.c_str(), client_port_);
     }
-
-    state_ = ReadState::READ_HEADER;
-    bytes_needed_ = 1;
-    bytes_read_ = 0;
-    remaining_length_ = 0;
-    header_size_ = 0;
   }
 
   return ret;
