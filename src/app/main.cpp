@@ -13,118 +13,129 @@
 
 int run_mqtt_server(const mqtt::Config& config)
 {
-  std::vector<std::thread> threads;
+  int ret = MQ_SUCCESS;
   std::unique_ptr<mqtt::auth::AuthManager> auth_manager;
-  if (mqtt::auth::configure_auth(config.auth, MQ_MEM_MANAGER.get_root_allocator(), auth_manager) != MQ_SUCCESS) {
+  if (mqtt::auth::configure_auth(config.auth, MQ_MEM_MANAGER.get_root_allocator(), auth_manager) !=
+      MQ_SUCCESS) {
     LOG_ERROR("Authentication configuration failed; refusing to open listener");
-    return 1;
-  }
+    ret = 1;
+  } else {
+    // 初始化全局会话管理器
+    mqtt::GlobalSessionManager& session_manager = mqtt::GlobalSessionManagerInstance::instance();
+    session_manager.set_implicit_no_local(config.mqtt.implicit_no_local);
+    session_manager.set_retain_available(config.mqtt.retain_available);
+    session_manager.set_retain_config(config.retain);
 
-  // 初始化全局会话管理器
-  mqtt::GlobalSessionManager& session_manager = mqtt::GlobalSessionManagerInstance::instance();
-  session_manager.set_implicit_no_local(config.mqtt.implicit_no_local);
-  session_manager.set_retain_available(config.mqtt.retain_available);
-  session_manager.set_retain_config(config.retain);
+    try {
+      session_manager.configure_persistence(config.persistence);
+    } catch (const std::exception& error) {
+      LOG_ERROR("Persistence initialization failed: {}", error.what());
+      ret = 1;
+    }
 
-  try { session_manager.configure_persistence(config.persistence); }
-  catch (const std::exception& error) { LOG_ERROR("Persistence initialization failed: {}", error.what()); return 1; }
+    if (ret == MQ_SUCCESS) {
+      std::vector<std::thread> threads;
+      // 预注册线程数量和预期客户端数量
+      session_manager.pre_register_threads(config.server.thread_count,
+                                           config.server.max_connections);
 
-  // 预注册线程数量和预期客户端数量
-  session_manager.pre_register_threads(config.server.thread_count, config.server.max_connections);
+      LOG_INFO("Session manager initialized for {} threads, {} max clients",
+               config.server.thread_count, config.server.max_connections);
 
-  LOG_INFO("Session manager initialized for {} threads, {} max clients", config.server.thread_count,
-           config.server.max_connections);
+      MQTTServer server(config.server, config.memory, mqtt::ProtocolLimits::from_config(config));
+      server.set_auth_manager(auth_manager.get());
 
-  MQTTServer server(config.server, config.memory, mqtt::ProtocolLimits::from_config(config));
-  server.set_auth_manager(auth_manager.get());
+      LOG_INFO("Starting MQTT server on {}:{}", config.server.bind_address, config.server.port);
 
-  LOG_INFO("Starting MQTT server on {}:{}", config.server.bind_address, config.server.port);
+      if (MQ_FAIL(server.start())) {
+        LOG_ERROR("Failed to start MQTT server, error code: {}", ret);
+        ret = 1;
+      } else {
+        if (config.server.thread_count > 1) {
+          for (int i = 0; i < config.server.thread_count; i++) {
+            threads.push_back(std::thread([&] {
+              // 每个工作线程启动时注册到会话管理器
+              std::thread::id thread_id = std::this_thread::get_id();
+              mqtt::ThreadLocalSessionManager* local_manager =
+                  session_manager.register_thread_manager(thread_id);
 
-  int ret = server.start();
-  if (MQ_FAIL(ret)) {
-    LOG_ERROR("Failed to start MQTT server, error code: {}", ret);
-    return 1;
-  }
+              if (local_manager) {
+                LOG_INFO("MQTT server thread started, session manager registered for thread: {}",
+                         std::hash<std::thread::id>{}(thread_id));
+              } else {
+                LOG_ERROR("Failed to register session manager for thread: {}",
+                          std::hash<std::thread::id>{}(thread_id));
+              }
 
-  if (config.server.thread_count > 1) {
-    for (int i = 0; i < config.server.thread_count; i++) {
-      threads.push_back(std::thread([&] {
-        // 每个工作线程启动时注册到会话管理器
-        std::thread::id thread_id = std::this_thread::get_id();
-        mqtt::ThreadLocalSessionManager* local_manager =
-            session_manager.register_thread_manager(thread_id);
+              server.run();
+              LOG_INFO("MQTT server thread stopped");
+            }));
+          }
 
-        if (local_manager) {
-          LOG_INFO("MQTT server thread started, session manager registered for thread: {}",
-                   std::hash<std::thread::id>{}(thread_id));
+          // 等待所有线程注册完成，然后切换到运行模式
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));  // 给线程注册一些时间
+          session_manager.finalize_thread_registration();
+          LOG_INFO("All threads registered, session manager switched to running mode");
+
         } else {
-          LOG_ERROR("Failed to register session manager for thread: {}",
-                    std::hash<std::thread::id>{}(thread_id));
+          // 单线程模式也需要注册
+          std::thread::id thread_id = std::this_thread::get_id();
+          mqtt::ThreadLocalSessionManager* local_manager =
+              session_manager.register_thread_manager(thread_id);
+
+          if (local_manager) {
+            LOG_INFO("Single thread session manager registered for thread: {}",
+                     std::hash<std::thread::id>{}(thread_id));
+          } else {
+            LOG_ERROR("Failed to register session manager for single thread: {}",
+                      std::hash<std::thread::id>{}(thread_id));
+          }
+
+          session_manager.finalize_thread_registration();
+          LOG_INFO("Single thread mode, session manager switched to running mode");
         }
 
-        server.run();
+        // 启动进程监控器
+        std::unique_ptr<mqtt::ProcessMonitor> process_monitor;
+        if (config.monitoring.enabled) {
+          process_monitor.reset(
+              new mqtt::ProcessMonitor(&session_manager, config.monitoring.interval_seconds));
+          process_monitor->set_verbose_output(config.monitoring.verbose_output);
+
+          // 如果配置了JSON输出文件，则设置
+          if (!config.monitoring.json_output_file.empty()) {
+            process_monitor->set_json_output_file(config.monitoring.json_output_file);
+          }
+
+          int monitor_result = process_monitor->start();
+          if (monitor_result == MQ_SUCCESS) {
+            LOG_INFO("Process monitor started successfully with {}s interval",
+                     config.monitoring.interval_seconds);
+            if (!config.monitoring.json_output_file.empty()) {
+              LOG_INFO("JSON status output enabled to file: {}",
+                       config.monitoring.json_output_file);
+            }
+          } else {
+            LOG_ERROR("Failed to start process monitor: {}", monitor_result);
+          }
+        } else {
+          LOG_INFO("Process monitor disabled by configuration");
+        }
+
+        if (config.server.thread_count == 1) {
+          server.run();
+        }
+
+        for (auto& thread : threads) {
+          thread.join();
+        }
+        server.stop();
+
         LOG_INFO("MQTT server thread stopped");
-      }));
-    }
-
-    // 等待所有线程注册完成，然后切换到运行模式
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // 给线程注册一些时间
-    session_manager.finalize_thread_registration();
-    LOG_INFO("All threads registered, session manager switched to running mode");
-
-  } else {
-    // 单线程模式也需要注册
-    std::thread::id thread_id = std::this_thread::get_id();
-    mqtt::ThreadLocalSessionManager* local_manager =
-        session_manager.register_thread_manager(thread_id);
-
-    if (local_manager) {
-      LOG_INFO("Single thread session manager registered for thread: {}",
-               std::hash<std::thread::id>{}(thread_id));
-    } else {
-      LOG_ERROR("Failed to register session manager for single thread: {}",
-                std::hash<std::thread::id>{}(thread_id));
-    }
-
-    session_manager.finalize_thread_registration();
-    LOG_INFO("Single thread mode, session manager switched to running mode");
-  }
-
-  // 启动进程监控器
-  std::unique_ptr<mqtt::ProcessMonitor> process_monitor;
-  if (config.monitoring.enabled) {
-    process_monitor.reset(new mqtt::ProcessMonitor(&session_manager, config.monitoring.interval_seconds));
-    process_monitor->set_verbose_output(config.monitoring.verbose_output);
-    
-    // 如果配置了JSON输出文件，则设置
-    if (!config.monitoring.json_output_file.empty()) {
-      process_monitor->set_json_output_file(config.monitoring.json_output_file);
-    }
-    
-    int monitor_result = process_monitor->start();
-    if (monitor_result == MQ_SUCCESS) {
-      LOG_INFO("Process monitor started successfully with {}s interval", config.monitoring.interval_seconds);
-      if (!config.monitoring.json_output_file.empty()) {
-        LOG_INFO("JSON status output enabled to file: {}", config.monitoring.json_output_file);
       }
-    } else {
-      LOG_ERROR("Failed to start process monitor: {}", monitor_result);
     }
-  } else {
-    LOG_INFO("Process monitor disabled by configuration");
   }
-
-  if (config.server.thread_count == 1) {
-    server.run();
-  }
-
-  for (auto& thread : threads) {
-    thread.join();
-  }
-  server.stop();
-
-  LOG_INFO("MQTT server thread stopped");
-  return 0;
+  return ret;
 }
 
 bool file_exists(const std::string& filename)
