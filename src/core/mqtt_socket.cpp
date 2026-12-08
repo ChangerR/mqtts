@@ -18,6 +18,9 @@
 
 #include "mqtt_runtime.h"
 
+const int MQTTSocket::kGracefulDrainMs = 500;
+const size_t MQTTSocket::kGracefulDrainBytes = 1024 * 1024;
+
 int MQTTSocket::listen(const char* ip, int port, bool reuse, int backlog)
 {
   int ret = MQ_SUCCESS;
@@ -456,9 +459,93 @@ bool MQTTSocket::is_websocket_upgrade_request(int timeout_ms)
   return ret;
 }
 
+int MQTTSocket::shutdown_write()
+{
+  int ret = MQ_SUCCESS;
+  if (fd_ < 0) {
+    ret = MQ_ERR_SOCKET;
+  } else {
+    if (::shutdown(fd_, SHUT_WR) != 0 && errno != ENOTCONN) {
+      ret = MQ_ERR_SOCKET;
+    }
+    // 写路径看 connected_。排空用 ::recv，不走 MQTTSocket::recv。
+    connected_ = false;
+    graceful_close_pending_ = true;
+  }
+  return ret;
+}
+
+int MQTTSocket::drain_and_close(int max_wait_ms, size_t max_bytes)
+{
+  int ret = MQ_SUCCESS;
+  if (fd_ < 0) {
+    graceful_close_pending_ = false;
+    ret = close();
+  } else {
+    char buf[4096];
+    size_t drained = 0;
+    const int bounded_ms = max_wait_ms > 0 ? max_wait_ms : 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(bounded_ms);
+    while (true) {
+      if (drained > max_bytes) {
+        break;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        break;
+      }
+      const ssize_t n = ::recv(fd_, buf, sizeof(buf), MSG_NOSIGNAL);
+      if (n > 0) {
+        drained += static_cast<size_t>(n);
+        continue;
+      }
+      if (n == 0) {
+        break;
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        const auto now = std::chrono::steady_clock::now();
+        int remaining = 0;
+        if (now < deadline) {
+          remaining = static_cast<int>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        }
+        if (remaining <= 0) {
+          break;
+        }
+        const int waited = mqtt::runtime::current_runtime().wait_readable(fd_, remaining);
+        if (waited <= 0) {
+          if (waited < 0) {
+            ret = MQ_ERR_SOCKET_RECV;
+          }
+          break;
+        }
+        continue;
+      }
+      ret = MQ_ERR_SOCKET_RECV;
+      break;
+    }
+    // 会话清理已经返回。能读到字节，说明 fd 没在 cleanup 里被关掉。
+    if (drained > 0) {
+      LOG_INFO("Drained {} unread bytes before close", drained);
+    }
+    // close() 在标志仍为真时不会释放 fd。
+    graceful_close_pending_ = false;
+    const int close_ret = close();
+    if (ret == MQ_SUCCESS) {
+      ret = close_ret;
+    }
+  }
+  return ret;
+}
+
 int MQTTSocket::close()
 {
-  if (fd_ >= 0) {
+  int ret = MQ_SUCCESS;
+  // 会话清理和发送失败也会调用 close()。标志还在时不能关 fd，否则排空走不到，
+  // 未读数据会在这里被丢掉。drain_and_close() 会先清掉标志再进来。
+  if (!graceful_close_pending_ && fd_ >= 0) {
     if (connected_) {
       LOG_DEBUG("Closing connection to {}:{}", get_peer_addr(), get_peer_port());
     }
@@ -467,8 +554,9 @@ int MQTTSocket::close()
     ::close(fd_);
     fd_ = -1;
     connected_ = false;
+    graceful_close_pending_ = false;
   }
-  return MQ_SUCCESS;
+  return ret;
 }
 
 int MQTTSocket::set_nonblocking(bool nonblocking)
