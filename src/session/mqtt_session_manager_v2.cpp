@@ -1810,32 +1810,53 @@ struct PlannedDelivery
   uint8_t subscription_qos = 0;
 };
 
+bool mqtt_string_equals(const MQTTString& left, const std::string& right)
+{
+  bool same = false;
+  if (left.size() == right.size()) {
+    same = std::char_traits<char>::compare(left.data(), right.data(), left.size()) == 0;
+  }
+  return same;
+}
+
+// subscribers 来自 find_subscribers，已按 client_id 字节序排好，同一客户端连续出现。
+// No Local 在合并前按单条订阅判断。QoS 不高于已选订阅时保留先出现的那条。
 std::vector<PlannedDelivery> plan_subscription_deliveries(
     const std::vector<SubscriberInfo>& subscribers, const std::string& sender_id,
     uint8_t message_qos, bool message_retain, bool implicit_no_local)
 {
   std::vector<PlannedDelivery> planned;
-  std::unordered_map<std::string, size_t> index;
   for (const SubscriberInfo& subscriber : subscribers) {
-    const std::string id = from_mqtt_string(subscriber.client_id);
-    // No Local is decided per subscription before overlapping filters are merged.
-    if (id == sender_id && (implicit_no_local || subscriber.no_local))
+    if (mqtt_string_equals(subscriber.client_id, sender_id) &&
+        (implicit_no_local || subscriber.no_local)) {
       continue;
+    }
     const uint8_t delivery_qos = std::min(subscriber.qos, message_qos);
     const bool retain = subscriber.retain_as_published && message_retain;
-    const auto found = index.find(id);
-    if (found == index.end()) {
-      index.emplace(id, planned.size());
+    if (!planned.empty() && planned.back().client_id == subscriber.client_id) {
+      PlannedDelivery& chosen = planned.back();
+      if (subscriber.qos > chosen.subscription_qos) {
+        chosen.qos = delivery_qos;
+        chosen.retain = retain;
+        chosen.subscription_qos = subscriber.qos;
+      }
+    } else {
       planned.push_back(
           PlannedDelivery{subscriber.client_id, delivery_qos, retain, subscriber.qos});
-    } else if (subscriber.qos > planned[found->second].subscription_qos) {
-      PlannedDelivery& chosen = planned[found->second];
-      chosen.qos = delivery_qos;
-      chosen.retain = retain;
-      chosen.subscription_qos = subscriber.qos;
     }
   }
   return planned;
+}
+
+bool persisted_target_contains(const std::vector<std::string>& persisted_targets,
+                               const MQTTString& client_id)
+{
+  bool found = false;
+  if (!persisted_targets.empty()) {
+    const std::string target = from_mqtt_string(client_id);
+    found = std::binary_search(persisted_targets.begin(), persisted_targets.end(), target);
+  }
+  return found;
 }
 }  // namespace
 
@@ -2093,8 +2114,7 @@ int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
         packet.properties, sender_client_id, global_allocator_));
     std::unordered_map<uint8_t, SharedMessageContentPtr> shaped;
     for (const PlannedDelivery& delivery : planned) {
-      const std::string target = from_mqtt_string(delivery.client_id);
-      if (std::binary_search(persisted_targets.begin(), persisted_targets.end(), target))
+      if (persisted_target_contains(persisted_targets, delivery.client_id))
         continue;
       SharedMessageContentPtr outbound = content;
       if (delivery.qos != packet.qos || delivery.retain != packet.retain) {
