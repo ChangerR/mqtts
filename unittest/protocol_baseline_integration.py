@@ -2200,6 +2200,130 @@ def retained_counter_restart(binary):
     print('PASS P0-8 retained counters survive restart', flush=True)
 
 
+def publish_bytes(topic, payload):
+    return packet(0x30, utf(topic) + b'\x00' + payload)
+
+
+def coalesced_packets(binary):
+    broker = Broker(binary, 1, 30, 10)
+    try:
+        client = Client(broker.port)
+        try:
+            topic = 'pr4/co'
+            blob = connect_packet('pr4-co-pub', 5, 30)
+            blob += packet(0x82, b'\x00\x01' + b'\x00' + utf(topic) + bytes([0]))
+            for index in range(200):
+                blob += publish_bytes(topic, struct.pack('!I', index))
+            client.sock.sendall(blob)
+            header, body = client.read(3)
+            if header != 0x20 or body[1] != 0:
+                raise AssertionError('CONNACK %s %s' % (header, body.hex()))
+            header, body = client.read(3)
+            if header != 0x90 or body[-1] != 0:
+                raise AssertionError('SUBACK %s %s' % (header, body.hex()))
+            for index in range(200):
+                header, body = client.read(3)
+                got_topic, payload = publish_of(header, body, 5)
+                if got_topic != topic or payload != struct.pack('!I', index):
+                    raise AssertionError('publish %s want %s payload %s' % (index, topic, payload))
+        finally:
+            client.close()
+    finally:
+        broker.close()
+    print('PASS coalesced_packets', flush=True)
+
+
+def dribbled_bytes(binary):
+    broker = Broker(binary, 1, 30, 10)
+    try:
+        client = Client(broker.port)
+        try:
+            topic = 'pr4/drib'
+            # 自投递需要先订阅。CONNECT、SUBSCRIBE、PUBLISH 都逐字节送入。
+            blob = connect_packet('pr4-drib', 5, 30)
+            blob += packet(0x82, b'\x00\x01' + b'\x00' + utf(topic) + bytes([0]))
+            blob += publish_bytes(topic, b'hi')
+            for byte in blob:
+                client.sock.sendall(bytes([byte]))
+                time.sleep(0.001)
+            header, body = client.read(3)
+            if header != 0x20 or body[1] != 0:
+                raise AssertionError('CONNACK %s %s' % (header, body.hex()))
+            header, body = client.read(3)
+            if header != 0x90 or body[-1] != 0:
+                raise AssertionError('SUBACK %s %s' % (header, body.hex()))
+            header, body = client.read(3)
+            got_topic, payload = publish_of(header, body, 5)
+            if got_topic != topic or payload != b'hi':
+                raise AssertionError('delivery %s %s' % (got_topic, payload))
+        finally:
+            client.close()
+    finally:
+        broker.close()
+    print('PASS dribbled_bytes', flush=True)
+
+
+def oversize_after_valid(binary):
+    broker = Broker(binary, 1, 30, 10, max_packet_size=1024)
+    try:
+        client = Client(broker.port)
+        try:
+            connect(client, 'pr4-over-pub', 5, 30)
+            subscribe(client, 'pr4/over', 5)
+            topic = 'pr4/over'
+            blob = b''
+            for index in range(3):
+                blob += publish_bytes(topic, struct.pack('!I', index))
+            blob += publish_bytes(topic, b'X' * 4096)
+            client.sock.sendall(blob)
+            for index in range(3):
+                header, body = client.read(3)
+                got_topic, payload = publish_of(header, body, 5)
+                if got_topic != topic or payload != struct.pack('!I', index):
+                    raise AssertionError('publish %s got %s %s' % (index, got_topic, payload))
+            header, body = client.read(3)
+            reason = disconnect_reason(header, body)
+            if reason != 0x95:
+                raise AssertionError('DISCONNECT 0x%02x, want 0x95' % reason)
+        finally:
+            client.close()
+    finally:
+        broker.close()
+    print('PASS oversize_after_valid', flush=True)
+
+
+def trailing_connect_after_disconnect(binary):
+    # 同一次 sendall 里 DISCONNECT 后面还有 CONNECT。关连接后不能再处理缓冲里的包，
+    # 否则会接管仍然在线的同名会话。
+    broker = Broker(binary, 1, 30, 10)
+    try:
+        victim = Client(broker.port)
+        trailer = Client(broker.port)
+        publisher = None
+        try:
+            connect(victim, 'pr4-victim', 5, 30)
+            subscribe(victim, 'pr4/victim', 5)
+            connect(trailer, 'pr4-trail', 5, 30)
+            trailer.sock.sendall(packet(0xE0, b'') + connect_packet('pr4-victim', 5, 30))
+            quiet(victim, 0.6)
+            publisher = Client(broker.port)
+            connect(publisher, 'pr4-victim-pub', 5, 30)
+            publish(publisher, 'pr4/victim', b'stay', 5)
+            header, body = victim.read(3)
+            topic, payload = publish_of(header, body, 5)
+            if topic != 'pr4/victim' or payload != b'stay':
+                raise AssertionError('victim delivery %s %s' % (topic, payload))
+            trailer.expect_closed(2)
+        finally:
+            victim.close()
+            trailer.close()
+            if publisher:
+                publisher.close()
+    finally:
+        broker.close()
+    print('PASS trailing_connect_after_disconnect', flush=True)
+
+
 def run(binary):
     for websocket in (False, True):
         will_rejections(binary, websocket)
@@ -2226,6 +2350,10 @@ def run(binary):
     will_delay_and_no_local(binary)
     retain_durable(binary)
     retained_counter_restart(binary)
+    coalesced_packets(binary)
+    dribbled_bytes(binary)
+    oversize_after_valid(binary)
+    trailing_connect_after_disconnect(binary)
 
 
 def main():
