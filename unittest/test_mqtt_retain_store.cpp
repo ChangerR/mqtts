@@ -3,6 +3,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,6 +44,135 @@ std::vector<std::string> topics_of(const mqtt::RetainMatchResult& matched)
     topics.push_back(mqtt::from_mqtt_string(matched.messages[i].content->topic_name));
   }
   return topics;
+}
+
+const int kPruneSeed = 6;
+
+std::vector<std::string> split_topic(const std::string& topic)
+{
+  std::vector<std::string> parts;
+  std::string current;
+  for (size_t i = 0; i < topic.size(); ++i) {
+    if (topic[i] == '/') {
+      parts.push_back(current);
+      current.clear();
+    } else {
+      current.push_back(topic[i]);
+    }
+  }
+  parts.push_back(current);
+  return parts;
+}
+
+bool match_parts(const std::vector<std::string>& filter, const std::vector<std::string>& topic,
+                 size_t filter_index, size_t topic_index, bool root_level)
+{
+  bool ret = false;
+  if (filter_index == filter.size()) {
+    ret = topic_index == topic.size();
+  } else if (filter[filter_index] == "#") {
+    if (filter_index + 1 == filter.size()) {
+      const bool dollar = root_level && topic_index < topic.size() && !topic[topic_index].empty() &&
+                          topic[topic_index][0] == '$';
+      ret = !dollar;
+    }
+  } else if (topic_index < topic.size() && filter[filter_index] == "+") {
+    const bool dollar = root_level && !topic[topic_index].empty() && topic[topic_index][0] == '$';
+    if (!dollar) {
+      ret = match_parts(filter, topic, filter_index + 1, topic_index + 1, false);
+    }
+  } else if (topic_index < topic.size() && filter[filter_index] == topic[topic_index]) {
+    ret = match_parts(filter, topic, filter_index + 1, topic_index + 1, false);
+  }
+  return ret;
+}
+
+struct BruteMatch
+{
+  std::vector<std::string> topics;
+  bool truncated;
+
+  BruteMatch() : truncated(false) {}
+};
+
+BruteMatch brute_match(const std::vector<std::string>& all, const std::string& filter, size_t limit)
+{
+  BruteMatch ret;
+  std::vector<std::string> matched;
+  const std::vector<std::string> filter_parts = split_topic(filter);
+  for (size_t i = 0; i < all.size(); ++i) {
+    if (match_parts(filter_parts, split_topic(all[i]), 0, 0, true)) {
+      matched.push_back(all[i]);
+    }
+  }
+  std::sort(matched.begin(), matched.end());
+  if (limit == 0) {
+    ret.truncated = !matched.empty();
+  } else if (matched.size() > limit) {
+    ret.truncated = true;
+    matched.resize(limit);
+    ret.topics.swap(matched);
+  } else {
+    ret.topics.swap(matched);
+  }
+  return ret;
+}
+
+std::string join_segments(const std::vector<std::string>& parts)
+{
+  std::string topic;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i != 0) {
+      topic.push_back('/');
+    }
+    topic += parts[i];
+  }
+  return topic;
+}
+
+std::vector<std::string> prune_corpus(size_t count)
+{
+  const char* fixed[] = {
+      "!",           "0",    "a0",   "a!",    "a",       "a/b",   "a/c", "a/$b", "a/a!",  "a/a",
+      "a/a/x",       "p/a",  "p/a!", "p/a/x", "b/a",     "b/b",   "!/0", "0/a!", "a0/a!", "a!/0/a0",
+      "$sys/hidden", "a//b", "/foo", "/",     "x/y/z/w", "a/b/c", "m",   "m/b",  "c/x"};
+  std::set<std::string> unique;
+  for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); ++i) {
+    unique.insert(fixed[i]);
+  }
+  std::mt19937 rng(kPruneSeed);
+  const char chars[] = "!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._~";
+  const char* specials[] = {"!", "0", "a0", "a!", "a", "b", "", ".", "z", "A"};
+  std::uniform_int_distribution<int> depth_dist(1, 4);
+  std::uniform_int_distribution<int> kind_dist(0, 12);
+  std::uniform_int_distribution<int> special_dist(0, 9);
+  std::uniform_int_distribution<int> len_dist(1, 3);
+  std::uniform_int_distribution<int> char_dist(0, static_cast<int>(sizeof(chars) - 2));
+  while (unique.size() < count) {
+    const int depth = depth_dist(rng);
+    std::vector<std::string> parts;
+    for (int level = 0; level < depth; ++level) {
+      std::string segment;
+      const int kind = kind_dist(rng);
+      if (kind < 6) {
+        segment = specials[special_dist(rng)];
+      } else {
+        const int len = len_dist(rng);
+        for (int ch = 0; ch < len; ++ch) {
+          segment.push_back(chars[char_dist(rng)]);
+        }
+      }
+      if (kind == 11) {
+        segment.insert(0, "$");
+      }
+      parts.push_back(segment);
+    }
+    const std::string topic = join_segments(parts);
+    if (!topic.empty()) {
+      unique.insert(topic);
+    }
+  }
+  return std::vector<std::string>(unique.begin(), unique.end());
 }
 
 }  // namespace
@@ -334,4 +465,102 @@ TEST(RetainStore, WriteCostDoesNotGrowWithStoreSize)
   EXPECT_EQ(store.message_count(), static_cast<size_t>(total));
   std::printf("retain write: %.2f us/op at empty, %.2f us/op at %d entries\n", first, last, total);
   EXPECT_LT(last, first * 20 + 20.0);
+}
+
+TEST(RetainStore, PrunedMatchEqualsBruteForce)
+{
+  const std::vector<std::string> sample = {"a/b",          "a/c",    "a/b/c", "sport",
+                                           "sport/tennis", "$sys/a", "a/$b"};
+  EXPECT_EQ(brute_match(sample, "a/+", 10).topics,
+            (std::vector<std::string>{"a/$b", "a/b", "a/c"}));
+  EXPECT_EQ(brute_match(sample, "a/#", 10).topics,
+            (std::vector<std::string>{"a/$b", "a/b", "a/b/c", "a/c"}));
+  EXPECT_EQ(brute_match(sample, "sport/#", 10).topics,
+            (std::vector<std::string>{"sport", "sport/tennis"}));
+  EXPECT_EQ(brute_match(sample, "#", 10).topics,
+            (std::vector<std::string>{"a/$b", "a/b", "a/b/c", "a/c", "sport", "sport/tennis"}));
+  EXPECT_EQ(brute_match(sample, "#", 1).topics, (std::vector<std::string>{"a/$b"}));
+  EXPECT_TRUE(brute_match(sample, "#", 1).truncated);
+  const std::vector<std::string> bang = {"p/a/x", "p/a!", "p/a"};
+  EXPECT_EQ(brute_match(bang, "p/#", 2).topics, (std::vector<std::string>{"p/a", "p/a!"}));
+  EXPECT_TRUE(brute_match(bang, "p/#", 2).truncated);
+
+  MQTTAllocator allocator("retain-prune", MQTTMemoryTag::MEM_TAG_RETAIN, 0);
+  mqtt::RetainStore store(&allocator);
+  const mqtt::MQTTString sender = mqtt::to_mqtt_string("pr6-brute-pub", &allocator);
+  const mqtt::RetainConfig limits = limits_of(10000, 100, 1000000);
+  const auto now = clock_type::time_point(std::chrono::seconds(6));
+  const std::vector<std::string> topics = prune_corpus(5000);
+  for (size_t i = 0; i < topics.size(); ++i) {
+    const mqtt::RetainWriteResult stored =
+        store.store(publish(&allocator, topics[i], "v"), sender, limits, now);
+    EXPECT_EQ(stored.kind, mqtt::RetainWriteResult::Stored) << topics[i];
+  }
+  EXPECT_EQ(store.message_count(), topics.size());
+
+  const char* filters[] = {"#", "a/#", "+/b", "+/+/#", "a/+"};
+  const size_t limits_n[] = {1, 7, 100, 10000};
+  for (size_t fi = 0; fi < sizeof(filters) / sizeof(filters[0]); ++fi) {
+    for (size_t li = 0; li < sizeof(limits_n) / sizeof(limits_n[0]); ++li) {
+      const BruteMatch expected = brute_match(topics, filters[fi], limits_n[li]);
+      const mqtt::RetainMatchResult matched = store.match(filters[fi], limits_n[li], now);
+      EXPECT_EQ(topics_of(matched), expected.topics) << filters[fi] << " limit " << limits_n[li];
+      EXPECT_EQ(matched.truncated, expected.truncated) << filters[fi] << " limit " << limits_n[li];
+    }
+  }
+}
+
+TEST(RetainStore, SiblingWithBangSortsBeforeSlash)
+{
+  MQTTAllocator allocator("retain-bang", MQTTMemoryTag::MEM_TAG_RETAIN, 0);
+  mqtt::RetainStore store(&allocator);
+  const mqtt::MQTTString sender = mqtt::to_mqtt_string("pr6-bang-pub", &allocator);
+  const mqtt::RetainConfig limits = limits_of(10, 100, 1000);
+  const auto now = clock_type::time_point(std::chrono::seconds(6));
+  EXPECT_EQ(store.store(publish(&allocator, "p/a/x", "x"), sender, limits, now).kind,
+            mqtt::RetainWriteResult::Stored);
+  EXPECT_EQ(store.store(publish(&allocator, "p/a!", "!"), sender, limits, now).kind,
+            mqtt::RetainWriteResult::Stored);
+  EXPECT_EQ(store.store(publish(&allocator, "p/a", "a"), sender, limits, now).kind,
+            mqtt::RetainWriteResult::Stored);
+  const mqtt::RetainMatchResult matched = store.match("p/#", 2, now);
+  EXPECT_EQ(topics_of(matched), (std::vector<std::string>{"p/a", "p/a!"}));
+  EXPECT_TRUE(matched.truncated);
+}
+
+TEST(RetainStore, LargeStoreWildcardIsFast)
+{
+  MQTTAllocator allocator("retain-fast", MQTTMemoryTag::MEM_TAG_RETAIN, 0);
+  mqtt::RetainStore store(&allocator);
+  const mqtt::MQTTString sender = mqtt::to_mqtt_string("pr6-fast-pub", &allocator);
+  const mqtt::RetainConfig limits = limits_of(200000, 100, size_t(1) << 32);
+  const auto now = clock_type::time_point(std::chrono::seconds(6));
+  const int total = 100000;
+  const size_t deliver = 1000;
+  std::vector<std::string> topics;
+  topics.reserve(static_cast<size_t>(total));
+  for (int i = 0; i < total; ++i) {
+    topics.push_back("store/" + std::to_string(i));
+    store.store(publish(&allocator, topics.back(), "v"), sender, limits, now);
+  }
+  EXPECT_EQ(store.message_count(), static_cast<size_t>(total));
+  std::vector<double> elapsed;
+  mqtt::RetainMatchResult matched;
+  for (int i = 0; i < 5; ++i) {
+    const auto start = clock_type::now();
+    matched = store.match("store/#", deliver, now);
+    elapsed.push_back(std::chrono::duration<double, std::milli>(clock_type::now() - start).count());
+  }
+  std::sort(elapsed.begin(), elapsed.end());
+  const double median = elapsed[2];
+  std::printf("retain wildcard match median %.3f ms (samples", median);
+  for (size_t i = 0; i < elapsed.size(); ++i) {
+    std::printf(" %.3f", elapsed[i]);
+  }
+  std::printf(")\n");
+  EXPECT_LT(median, 5.0);
+  std::sort(topics.begin(), topics.end());
+  topics.resize(deliver);
+  EXPECT_EQ(topics_of(matched), topics);
+  EXPECT_TRUE(matched.truncated);
 }

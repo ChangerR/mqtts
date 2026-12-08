@@ -4,10 +4,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <queue>
 #include <set>
 #include <string>
-#include <unordered_map>
 #include <vector>
 #include "mqtt_config.h"
 #include "mqtt_message_queue.h"
@@ -97,7 +97,7 @@ class RetainStore
  private:
   struct Node
   {
-    std::unordered_map<std::string, Node*> children;
+    std::map<std::string, Node*> children;
     SharedMessageContentPtr content;
     bool has_message;
     bool has_expiry;
@@ -139,6 +139,10 @@ class RetainStore
   void account_removed(size_t bytes);
   void destroy_node(Node* node);
   const char* warn_locked(const char* reason);
+  bool can_prune(const MatchPick& pick, const std::string& subtree_topic) const;
+  // 只回答过滤器能否命中，不看过期。'#' 覆盖非空子树里的任意消息。
+  bool filter_matches(const Node* node, const std::vector<std::string>& filter, size_t index,
+                      bool root_level) const;
   void offer(MatchPick& pick, RetainedCopy copy) const;
   void consider(Node* node, const std::string& topic, std::chrono::steady_clock::time_point now,
                 MatchPick& pick, std::vector<std::string>& expired) const;
