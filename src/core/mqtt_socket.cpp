@@ -526,6 +526,10 @@ int MQTTSocket::drain_and_close(int max_wait_ms, size_t max_bytes)
       ret = MQ_ERR_SOCKET_RECV;
       break;
     }
+    // 会话清理已经返回。能读到字节，说明 fd 没在 cleanup 里被关掉。
+    if (drained > 0) {
+      LOG_INFO("Drained {} unread bytes before close", drained);
+    }
     // close() 在标志仍为真时不会释放 fd。
     graceful_close_pending_ = false;
     const int close_ret = close();

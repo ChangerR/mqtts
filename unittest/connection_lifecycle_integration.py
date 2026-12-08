@@ -4,6 +4,7 @@
 import argparse
 import errno
 import os
+import re
 import socket
 import struct
 import threading
@@ -429,6 +430,39 @@ def drain_is_bounded(binary):
         broker.close()
 
 
+def drain_after_cleanup_still_reads_reason(binary):
+    """cleanup 之后仍要排空。客户端读得到 0x95，broker 日志里的丢弃字节来自这次 recv。"""
+    broker = Broker(binary, 1, 30, 10, max_packet_size=1024)
+    sock = _connect_raw(broker.port, 'pr7-after-cleanup', 5)
+    try:
+        sock.sendall(_publish_64kib())
+        header, body = _read_mqtt(sock)
+        if header != 0xE0 or not body or body[0] != 0x95:
+            raise AssertionError('pr7-after-cleanup got 0x%02x %s' % (header, body.hex()))
+        try:
+            tail = sock.recv(4096)
+        except ConnectionResetError as error:
+            raise AssertionError('pr7-after-cleanup reset before EOF') from error
+        if tail != b'':
+            raise AssertionError('pr7-after-cleanup expected EOF, got %r' % (tail[:16],))
+        deadline = time.monotonic() + 2.0
+        drained = None
+        while time.monotonic() < deadline:
+            text = (broker.root / 'broker.log').read_text(errors='replace')
+            match = re.search(r'Drained (\d+) unread bytes before close', text)
+            if match:
+                drained = int(match.group(1))
+                break
+            time.sleep(0.02)
+        if drained is None or drained < 60 * 1024:
+            raise AssertionError('pr7-after-cleanup drain %s\n%s' % (drained, broker.tail()))
+        if broker.proc.poll() is not None:
+            raise AssertionError('broker exited\n' + broker.tail())
+    finally:
+        sock.close()
+        broker.close()
+
+
 def v311_oversize_still_closes(binary):
     """3.1.1 没有 DISCONNECT，超大包仍应在 2 秒内关掉。"""
     broker = Broker(binary, 1, 30, 10, max_packet_size=1024)
@@ -484,6 +518,7 @@ def main():
     run(args.broker)
     oversize_publish_gets_disconnect_not_rst(args.broker)
     drain_is_bounded(args.broker)
+    drain_after_cleanup_still_reads_reason(args.broker)
     v311_oversize_still_closes(args.broker)
     print('PASS connection lifecycle', flush=True)
 
