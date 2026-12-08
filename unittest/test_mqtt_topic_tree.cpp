@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <future>
@@ -8,10 +9,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "logger.h"
 #include "mqtt_allocator.h"
 #include "mqtt_define.h"
 #include "mqtt_topic_tree.h"
-#include "logger.h"
 
 using namespace mqtt;
 
@@ -1086,6 +1087,32 @@ TEST_F(TopicTreeTest, RepeatedSubscriptionsSameClient)
   EXPECT_EQ(tree->find_subscribers(topic, result), MQ_SUCCESS);
   EXPECT_EQ(result.total_count, 1);
   EXPECT_EQ(result.subscribers[0].qos, 2); // Latest QoS should be used
+}
+
+TEST_F(TopicTreeTest, FindSubscribersSortedByClientIdBytes)
+{
+  const std::string topic = "pr5/bytes";
+  std::vector<std::string> client_ids;
+  client_ids.push_back("a0");
+  client_ids.push_back(std::string("\xc3\xa9", 2));
+  client_ids.push_back("A");
+  client_ids.push_back("a/");
+  client_ids.push_back("a");
+
+  for (const std::string& client_id : client_ids) {
+    EXPECT_EQ(tree->subscribe(create_mqtt_string(topic), create_mqtt_string(client_id), 0),
+              MQ_SUCCESS);
+  }
+
+  TopicMatchResult result(tree_allocator);
+  EXPECT_EQ(tree->find_subscribers(create_mqtt_string(topic), result), MQ_SUCCESS);
+  ASSERT_EQ(result.subscribers.size(), client_ids.size());
+
+  std::vector<std::string> expected = client_ids;
+  std::sort(expected.begin(), expected.end());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(from_mqtt_string(result.subscribers[i].client_id), expected[i]);
+  }
 }
 
 TEST_F(TopicTreeTest, UnsubscribeNonexistentSubscription)
