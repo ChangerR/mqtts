@@ -66,20 +66,23 @@ std::string RetainStore::join_topic(const std::string& parent, const std::string
 
 RetainStore::Node* RetainStore::descend(Node* node, const std::vector<std::string>& segments, bool create)
 {
+  Node* ret = node;
   for (size_t i = 0; i < segments.size(); ++i) {
-    std::unordered_map<std::string, Node*>::iterator found = node->children.find(segments[i]);
-    if (found == node->children.end()) {
+    std::unordered_map<std::string, Node*>::iterator found = ret->children.find(segments[i]);
+    if (found == ret->children.end()) {
       if (!create) {
-        return nullptr;
+        ret = nullptr;
+        break;
+      } else {
+        Node* child = new Node();
+        ret->children.insert(std::make_pair(segments[i], child));
+        ret = child;
       }
-      Node* child = new Node();
-      node->children.insert(std::make_pair(segments[i], child));
-      node = child;
     } else {
-      node = found->second;
+      ret = found->second;
     }
   }
-  return node;
+  return ret;
 }
 
 void RetainStore::unindex(const Node* node, const std::string& topic)
@@ -152,27 +155,30 @@ const char* RetainStore::warn_locked(const char* reason)
 bool RetainStore::peek(const std::string& topic, RetainedCopy& out,
                        std::chrono::steady_clock::time_point now) const
 {
-  if (topic.empty()) {
-    return false;
-  }
-  ReadLockGuard lock(mutex_);
-  const Node* node = &root_;
-  const std::vector<std::string> segments = split(topic);
-  for (size_t i = 0; i < segments.size(); ++i) {
-    std::unordered_map<std::string, Node*>::const_iterator found = node->children.find(segments[i]);
-    if (found == node->children.end()) {
-      return false;
+  bool ret = false;
+  if (!topic.empty()) {
+    ReadLockGuard lock(mutex_);
+    const Node* node = &root_;
+    const std::vector<std::string> segments = split(topic);
+    for (size_t i = 0; i < segments.size(); ++i) {
+      std::unordered_map<std::string, Node*>::const_iterator found =
+          node->children.find(segments[i]);
+      if (found == node->children.end()) {
+        node = nullptr;
+        break;
+      } else {
+        node = found->second;
+      }
     }
-    node = found->second;
+    if (node != nullptr && node->has_message && !(node->has_expiry && now >= node->expires_at)) {
+      out.topic = topic;
+      out.content = node->content;
+      out.has_expiry = node->has_expiry;
+      out.expires_at = node->expires_at;
+      ret = true;
+    }
   }
-  if (!node->has_message || (node->has_expiry && now >= node->expires_at)) {
-    return false;
-  }
-  out.topic = topic;
-  out.content = node->content;
-  out.has_expiry = node->has_expiry;
-  out.expires_at = node->expires_at;
-  return true;
+  return ret;
 }
 
 RetainWriteResult RetainStore::install(const RetainedCopy& copy)
