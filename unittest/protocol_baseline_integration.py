@@ -2292,6 +2292,38 @@ def oversize_after_valid(binary):
     print('PASS oversize_after_valid', flush=True)
 
 
+def trailing_connect_after_disconnect(binary):
+    # 同一次 sendall 里 DISCONNECT 后面还有 CONNECT。关连接后不能再处理缓冲里的包，
+    # 否则会接管仍然在线的同名会话。
+    broker = Broker(binary, 1, 30, 10)
+    try:
+        victim = Client(broker.port)
+        trailer = Client(broker.port)
+        publisher = None
+        try:
+            connect(victim, 'pr4-victim', 5, 30)
+            subscribe(victim, 'pr4/victim', 5)
+            connect(trailer, 'pr4-trail', 5, 30)
+            trailer.sock.sendall(packet(0xE0, b'') + connect_packet('pr4-victim', 5, 30))
+            quiet(victim, 0.6)
+            publisher = Client(broker.port)
+            connect(publisher, 'pr4-victim-pub', 5, 30)
+            publish(publisher, 'pr4/victim', b'stay', 5)
+            header, body = victim.read(3)
+            topic, payload = publish_of(header, body, 5)
+            if topic != 'pr4/victim' or payload != b'stay':
+                raise AssertionError('victim delivery %s %s' % (topic, payload))
+            trailer.expect_closed(2)
+        finally:
+            victim.close()
+            trailer.close()
+            if publisher:
+                publisher.close()
+    finally:
+        broker.close()
+    print('PASS trailing_connect_after_disconnect', flush=True)
+
+
 def run(binary):
     for websocket in (False, True):
         will_rejections(binary, websocket)
@@ -2321,6 +2353,7 @@ def run(binary):
     coalesced_packets(binary)
     dribbled_bytes(binary)
     oversize_after_valid(binary)
+    trailing_connect_after_disconnect(binary)
 
 
 def main():
