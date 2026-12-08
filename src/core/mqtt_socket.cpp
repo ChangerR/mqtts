@@ -479,6 +479,7 @@ int MQTTSocket::drain_and_close(int max_wait_ms, size_t max_bytes)
 {
   int ret = MQ_SUCCESS;
   if (fd_ < 0) {
+    graceful_close_pending_ = false;
     ret = close();
   } else {
     char buf[4096];
@@ -525,6 +526,8 @@ int MQTTSocket::drain_and_close(int max_wait_ms, size_t max_bytes)
       ret = MQ_ERR_SOCKET_RECV;
       break;
     }
+    // close() 在标志仍为真时不会释放 fd。
+    graceful_close_pending_ = false;
     const int close_ret = close();
     if (ret == MQ_SUCCESS) {
       ret = close_ret;
@@ -535,7 +538,10 @@ int MQTTSocket::drain_and_close(int max_wait_ms, size_t max_bytes)
 
 int MQTTSocket::close()
 {
-  if (fd_ >= 0) {
+  int ret = MQ_SUCCESS;
+  // 会话清理和发送失败也会调用 close()。标志还在时不能关 fd，否则排空走不到，
+  // 未读数据会在这里被丢掉。drain_and_close() 会先清掉标志再进来。
+  if (!graceful_close_pending_ && fd_ >= 0) {
     if (connected_) {
       LOG_DEBUG("Closing connection to {}:{}", get_peer_addr(), get_peer_port());
     }
@@ -546,7 +552,7 @@ int MQTTSocket::close()
     connected_ = false;
     graceful_close_pending_ = false;
   }
-  return MQ_SUCCESS;
+  return ret;
 }
 
 int MQTTSocket::set_nonblocking(bool nonblocking)

@@ -2419,9 +2419,17 @@ void MQTTProtocolHandler::dispose_will()
 void MQTTProtocolHandler::cleanup_session_registration(const char* context)
 {
   durable_running_ = false;
-  // The pump may be waiting for a slow reader. Shut down I/O before joining it.
-  if (socket_)
+  // The pump may be waiting for a slow reader. Wake it before joining.
+  // A pending graceful close still owns the fd: shutdown unblocks that wait
+  // without dropping the unread bytes client_routine will drain.
+  if (socket_ && socket_->graceful_close_pending()) {
+    const int fd = socket_->get_fd();
+    if (fd >= 0) {
+      ::shutdown(fd, SHUT_RDWR);
+    }
+  } else if (socket_) {
     socket_->close();
+  }
   while (durable_task_.is_valid() && !durable_task_.is_finished())
     runtime::current_runtime().wait(-1, 0, 5);
   durable_task_.release();

@@ -14,7 +14,12 @@ class MQTTSocket
       : fd_(fd), connected_(fd >= 0), graceful_close_pending_(false), peer_port_(0)
   {
   }
-  virtual ~MQTTSocket() { close(); }
+  // 析构必须释放 fd。优雅关闭若还没排空，这里清掉标志后按普通关闭处理，避免泄漏。
+  virtual ~MQTTSocket()
+  {
+    graceful_close_pending_ = false;
+    close();
+  }
 
   // Socket operations
   int listen(const char* ip, int port, bool reuse = true, int backlog = 128);
