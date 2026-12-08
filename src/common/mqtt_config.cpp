@@ -18,19 +18,19 @@ bool key_in(const std::vector<const char*>& keys, const std::string& key)
 
 const std::vector<const char*> kServerKeys = {"bind_address", "port", "max_connections", "backlog",
                                               "thread_count"};
-const std::vector<const char*> kMqttKeys = {
-    "max_packet_size",
-    "keep_alive_max",
-    "connect_timeout_seconds",
-    "implicit_no_local",
-    "max_qos",
-    "retain_available",
-    "wildcard_subscription_available",
-    "subscription_identifier_available",
-    "shared_subscription_available",
-    "topic_alias_maximum",
-    "receive_maximum",
-    "allow_mqtt3x"};
+const std::vector<const char*> kMqttKeys = {"max_packet_size",
+                                            "keep_alive_max",
+                                            "connect_timeout_seconds",
+                                            "implicit_no_local",
+                                            "max_qos",
+                                            "retain_available",
+                                            "wildcard_subscription_available",
+                                            "subscription_identifier_available",
+                                            "shared_subscription_available",
+                                            "topic_alias_maximum",
+                                            "receive_maximum",
+                                            "allow_mqtt3x",
+                                            "v3_quota_exceeded_action"};
 const std::vector<const char*> kMqttDeprecated = {"keep_alive_default"};
 const std::vector<const char*> kMemoryKeys = {"client_max_size"};
 const std::vector<const char*> kRetainKeys = {"max_messages", "max_payload_bytes", "max_total_bytes",
@@ -357,6 +357,10 @@ int ConfigManager::validate()
       } else if (config_.mqtt.receive_maximum < 1) {
         note_error("mqtt.receive_maximum 必须大于等于 1");
         ret = -1;
+      } else if (config_.mqtt.v3_quota_exceeded_action != "ack" &&
+                 config_.mqtt.v3_quota_exceeded_action != "disconnect") {
+        note_error("mqtt.v3_quota_exceeded_action 只允许 ack 或 disconnect");
+        ret = -1;
       } else {
         // 读缓冲和解析出的报文各占一份完整报文，另留 128KiB
         // 给连接状态（别名表、会话属性、遗嘱等）。
@@ -483,6 +487,10 @@ void ConfigManager::parse_mqtt_config(const YAML::Node& node)
 
   if (node["allow_mqtt3x"]) {
     config_.mqtt.allow_mqtt3x = node["allow_mqtt3x"].as<bool>();
+  }
+
+  if (node["v3_quota_exceeded_action"]) {
+    config_.mqtt.v3_quota_exceeded_action = node["v3_quota_exceeded_action"].as<std::string>();
   }
 }
 

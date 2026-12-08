@@ -66,6 +66,7 @@ struct MQTTProtocolConfig
   uint16_t topic_alias_maximum = 16;              // 主题别名最大值
   uint16_t receive_maximum = 65535;               // 接收最大值
   bool allow_mqtt3x = true;                       // 是否允许 MQTT 3.1 / 3.1.1
+  std::string v3_quota_exceeded_action = "ack";  // 3.1/3.1.1 全部在线目标被拒：ack 或 disconnect
 };
 
 // 保留消息限额。内存库按这些值截断；落盘格式不在这份改动里。
@@ -243,6 +244,7 @@ struct ProtocolLimits
   uint16_t topic_alias_maximum = 16;
   uint16_t receive_maximum = 65535;
   bool allow_mqtt3x = true;
+  std::string v3_quota_exceeded_action = "ack";
   bool persistence_enabled = false;
   RetainConfig retain;
 
@@ -263,6 +265,7 @@ struct ProtocolLimits
     limits.topic_alias_maximum = config.mqtt.topic_alias_maximum;
     limits.receive_maximum = config.mqtt.receive_maximum;
     limits.allow_mqtt3x = config.mqtt.allow_mqtt3x;
+    limits.v3_quota_exceeded_action = config.mqtt.v3_quota_exceeded_action;
     limits.persistence_enabled = config.persistence.enabled;
     limits.retain = config.retain;
     return limits;

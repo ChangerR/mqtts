@@ -248,6 +248,8 @@ add_test(NAME mqtt_connection_lifecycle_integration COMMAND ${Python3_EXECUTABLE
 set_tests_properties(mqtt_connection_lifecycle_integration PROPERTIES TIMEOUT 180)
 add_test(NAME mqtt_memory_send_integration COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/memory_send_integration.py --broker $<TARGET_FILE:mqtts>)
 set_tests_properties(mqtt_memory_send_integration PROPERTIES TIMEOUT 120)
+add_test(NAME mqtt_qos_ack_semantics_integration COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/qos_ack_semantics_integration.py --broker $<TARGET_FILE:mqtts>)
+set_tests_properties(mqtt_qos_ack_semantics_integration PROPERTIES TIMEOUT 120)
 add_executable(multi_pub_qos1_flood multi_pub_qos1_flood.c)
 target_link_libraries(multi_pub_qos1_flood PRIVATE pthread)
 add_test(NAME mqtt_multi_pub_qos1_integration COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/multi_pub_qos1_integration.py --broker $<TARGET_FILE:mqtts> --flood $<TARGET_FILE:multi_pub_qos1_flood>)

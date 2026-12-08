@@ -995,55 +995,74 @@ int WebSocketMQTTBridge::publish_message(const std::string& client_id, const std
                                          const std::vector<uint8_t>& payload, uint8_t qos,
                                          bool retain, const mqtt::Properties& properties)
 {
+  int ret = MQ_SUCCESS;
   if (retain && !effective_limits().retain_available) {
     auto handler = handlers_.find(client_id);
     if (handler != handlers_.end() && handler->second) {
       handler->second->close_connection();
     }
-    return MQ_ERR_FLOW_CLOSED;
-  }
-  if (auth_manager_) {
+    ret = MQ_ERR_FLOW_CLOSED;
+  } else if (auth_manager_) {
     const auto found = auth_contexts_.find(client_id);
-    if (found == auth_contexts_.end())
-      return MQ_ERR_CONNECT_NOT_AUTHORIZED;
-    const auto context = found->second;
-    mqtt::auth::AuthResult result = mqtt::auth::AuthResult::ACCESS_DENIED;
-    auth_manager_->check_publish(*context, mqtt::to_mqtt_string(topic, allocator_),
-                                 mqtt::to_mqtt_bytes(payload, allocator_), result);
-    if (result != mqtt::auth::AuthResult::SUCCESS) {
-      const bool denied = result == mqtt::auth::AuthResult::ACCESS_DENIED ||
-                          result == mqtt::auth::AuthResult::INVALID_CREDENTIALS ||
-                          result == mqtt::auth::AuthResult::USER_NOT_FOUND;
-      return denied ? MQ_ERR_CONNECT_NOT_AUTHORIZED : MQ_ERR_AUTH_UNAVAILABLE;
+    if (found == auth_contexts_.end()) {
+      ret = MQ_ERR_CONNECT_NOT_AUTHORIZED;
+    } else {
+      const auto context = found->second;
+      mqtt::auth::AuthResult result = mqtt::auth::AuthResult::ACCESS_DENIED;
+      auth_manager_->check_publish(*context, mqtt::to_mqtt_string(topic, allocator_),
+                                   mqtt::to_mqtt_bytes(payload, allocator_), result);
+      if (result != mqtt::auth::AuthResult::SUCCESS) {
+        const bool denied = result == mqtt::auth::AuthResult::ACCESS_DENIED ||
+                            result == mqtt::auth::AuthResult::INVALID_CREDENTIALS ||
+                            result == mqtt::auth::AuthResult::USER_NOT_FOUND;
+        ret = denied ? MQ_ERR_CONNECT_NOT_AUTHORIZED : MQ_ERR_AUTH_UNAVAILABLE;
+      }
     }
   }
-  if (!session_manager_) {
+  if (MQ_SUCC(ret) && !session_manager_) {
     LOG_ERROR("Session manager not initialized");
-    return MQ_ERR_SESSION_MANAGER_NOT_READY;
+    ret = MQ_ERR_SESSION_MANAGER_NOT_READY;
   }
+  if (MQ_SUCC(ret)) {
+    LOG_DEBUG("Publishing MQTT message from WebSocket client {}: topic={}, qos={}", client_id,
+              topic, qos);
 
-  LOG_DEBUG("Publishing MQTT message from WebSocket client {}: topic={}, qos={}", client_id, topic,
-            qos);
+    mqtt::PublishPacket packet(allocator_);
+    packet.topic_name = mqtt::to_mqtt_string(topic, allocator_);
+    packet.payload = mqtt::to_mqtt_bytes(payload, allocator_);
+    packet.qos = qos;
+    packet.retain = retain;
+    packet.dup = false;
+    packet.properties = properties;
 
-  // Create MQTT publish packet
-  mqtt::PublishPacket packet(allocator_);
-  packet.topic_name = mqtt::to_mqtt_string(topic, allocator_);
-  packet.payload = mqtt::to_mqtt_bytes(payload, allocator_);
-  packet.qos = qos;
-  packet.retain = retain;
-  packet.dup = false;
-  packet.properties = properties;
-
-  // Forward to MQTT broker via session manager
-  mqtt::MQTTString mqtt_topic = mqtt::to_mqtt_string(topic, allocator_);
-  mqtt::MQTTString mqtt_client_id = mqtt::to_mqtt_string(client_id, allocator_);
-  int ret = session_manager_->forward_publish_by_topic(mqtt_topic, packet, mqtt_client_id);
-
-  if (ret >= 0) {
-    stats_.mqtt_messages_sent++;
-    return MQ_SUCCESS;  // Session manager returns the recipient count.
+    mqtt::MQTTString mqtt_topic = mqtt::to_mqtt_string(topic, allocator_);
+    mqtt::MQTTString mqtt_client_id = mqtt::to_mqtt_string(client_id, allocator_);
+    mqtt::FanoutResult fanout;
+    const int forward_ret =
+        session_manager_->forward_publish_by_topic(mqtt_topic, packet, mqtt_client_id, fanout);
+    const auto protocol = client_protocol_versions_.find(client_id);
+    const int version = protocol == client_protocol_versions_.end() ? 0 : protocol->second;
+    const bool v5 = version >= 5;
+    const bool all_quota_rejected = fanout.matched > 0 && fanout.accepted == 0 &&
+                                    fanout.rejected_quota > 0 && !fanout.durable_accepted;
+    const bool quota_disconnect = effective_limits().v3_quota_exceeded_action == "disconnect";
+    if (forward_ret < 0) {
+      ret = forward_ret;
+      if (forward_ret == MQ_ERR_PUBLISH_QUOTA && v5 && qos >= 1) {
+        session_manager_->note_publish_quota_nack();
+      }
+    } else if (all_quota_rejected && v5 && qos >= 1) {
+      session_manager_->note_publish_quota_nack();
+      ret = MQ_ERR_PUBLISH_QUOTA;
+    } else if (all_quota_rejected && !v5 && quota_disconnect) {
+      ret = MQ_ERR_PUBLISH_QUOTA;
+    } else if (all_quota_rejected && !v5 && qos >= 1) {
+      session_manager_->note_publish_quota_acked_v3();
+      stats_.mqtt_messages_sent++;
+    } else {
+      stats_.mqtt_messages_sent++;
+    }
   }
-
   return ret;
 }
 
@@ -1360,97 +1379,120 @@ int WebSocketMQTTBridge::handle_mqtt_publish_packet(const std::string& client_id
       handler->second->close_connection();
     return err;
   };
-  if (!flow || !packet) {
-    return close_flow(mqtt::ReasonCode::ProtocolError, MQ_ERR_FLOW_CLOSED);
-  }
-  const mqtt::InboundTopicAliases::Result alias = flow->apply_inbound_topic_alias(packet);
-  const mqtt::ReasonCode alias_reason = mqtt::inbound_alias_disconnect_reason(alias);
-  if (alias_reason != mqtt::ReasonCode::Success) {
-    LOG_WARN("Inbound topic alias rejected for WebSocket client {} reason 0x{:02x}", client_id,
-             static_cast<uint8_t>(alias_reason));
-    return close_flow(alias_reason, MQ_ERR_FLOW_CLOSED);
-  }
-  if (packet->qos > 2 || ((packet->qos == 1 || packet->qos == 2) && packet->packet_id == 0)) {
-    return close_flow(mqtt::ReasonCode::ProtocolError, MQ_ERR_FLOW_CLOSED);
-  }
-  if (packet->retain && !effective_limits().retain_available) {
-    return close_flow(mqtt::ReasonCode::RetainNotSupported, MQ_ERR_FLOW_CLOSED);
-  }
-  if (flow && packet->qos > flow->granted_qos_limit()) {
-    return close_flow(mqtt::ReasonCode::QoSNotSupported, MQ_ERR_FLOW_CLOSED);
-  }
-  if (!flow && packet->qos == 2 && session_manager_ && session_manager_->durable_store()) {
-    return close_flow(mqtt::ReasonCode::QoSNotSupported, MQ_ERR_PUBLISH_QOS);
-  }
+  int ret = MQ_SUCCESS;
+  bool finished = false;
   bool qos2_tracked = false;
-  if (flow && packet->qos == 2) {
+  if (!flow || !packet) {
+    ret = close_flow(mqtt::ReasonCode::ProtocolError, MQ_ERR_FLOW_CLOSED);
+    finished = true;
+  }
+  if (!finished) {
+    const mqtt::InboundTopicAliases::Result alias = flow->apply_inbound_topic_alias(packet);
+    const mqtt::ReasonCode alias_reason = mqtt::inbound_alias_disconnect_reason(alias);
+    if (alias_reason != mqtt::ReasonCode::Success) {
+      LOG_WARN("Inbound topic alias rejected for WebSocket client {} reason 0x{:02x}", client_id,
+               static_cast<uint8_t>(alias_reason));
+      ret = close_flow(alias_reason, MQ_ERR_FLOW_CLOSED);
+      finished = true;
+    }
+  }
+  if (!finished &&
+      (packet->qos > 2 || ((packet->qos == 1 || packet->qos == 2) && packet->packet_id == 0))) {
+    ret = close_flow(mqtt::ReasonCode::ProtocolError, MQ_ERR_FLOW_CLOSED);
+    finished = true;
+  }
+  if (!finished && packet->retain && !effective_limits().retain_available) {
+    ret = close_flow(mqtt::ReasonCode::RetainNotSupported, MQ_ERR_FLOW_CLOSED);
+    finished = true;
+  }
+  if (!finished && flow && packet->qos > flow->granted_qos_limit()) {
+    ret = close_flow(mqtt::ReasonCode::QoSNotSupported, MQ_ERR_FLOW_CLOSED);
+    finished = true;
+  }
+  if (!finished && !flow && packet->qos == 2 && session_manager_ &&
+      session_manager_->durable_store()) {
+    ret = close_flow(mqtt::ReasonCode::QoSNotSupported, MQ_ERR_PUBLISH_QOS);
+    finished = true;
+  }
+  if (!finished && flow && packet->qos == 2) {
     switch (flow->admit_inbound_qos2(packet->packet_id)) {
       case mqtt::ConnectionFlow::Qos2Admit::Duplicate: {
         mqtt::PubRecPacket pubrec(allocator_);
         pubrec.type = mqtt::PacketType::PUBREC;
         pubrec.packet_id = packet->packet_id;
         pubrec.reason_code = mqtt::ReasonCode::Success;
-        return send_serialized_mqtt_packet(client_id, pubrec);
+        ret = send_serialized_mqtt_packet(client_id, pubrec);
+        finished = true;
+        break;
       }
       case mqtt::ConnectionFlow::Qos2Admit::Exceeded:
-        return close_flow(mqtt::ReasonCode::ReceiveMaximumExceeded, MQ_ERR_FLOW_CLOSED);
+        ret = close_flow(mqtt::ReasonCode::ReceiveMaximumExceeded, MQ_ERR_FLOW_CLOSED);
+        finished = true;
+        break;
       case mqtt::ConnectionFlow::Qos2Admit::Forward:
         qos2_tracked = true;
         break;
     }
   }
-  std::string topic = mqtt::from_mqtt_string(packet->topic_name);
-  std::vector<uint8_t> payload(packet->payload.begin(), packet->payload.end());
-  // 转发会在同一条连接的预算里再放一份载荷。先释放解析器那份，否则接近上限的 PUBLISH 会 bad_alloc。
-  {
-    mqtt::MQTTByteVector released(packet->payload.get_allocator());
-    packet->payload.swap(released);
+  if (!finished) {
+    std::string topic = mqtt::from_mqtt_string(packet->topic_name);
+    std::vector<uint8_t> payload(packet->payload.begin(), packet->payload.end());
+    // 转发会在同一条连接的预算里再放一份载荷。先释放解析器那份，否则接近上限的 PUBLISH 会
+    // bad_alloc。
+    {
+      mqtt::MQTTByteVector released(packet->payload.get_allocator());
+      packet->payload.swap(released);
+    }
+    ret =
+        publish_message(client_id, topic, payload, packet->qos, packet->retain, packet->properties);
+    const auto protocol = client_protocol_versions_.find(client_id);
+    const bool negative_ack = protocol != client_protocol_versions_.end() &&
+                              protocol->second >= 5 && (packet->qos == 1 || packet->qos == 2) &&
+                              (ret == MQ_ERR_CONNECT_NOT_AUTHORIZED ||
+                               ret == MQ_ERR_AUTH_UNAVAILABLE || ret == MQ_ERR_PUBLISH_QUOTA);
+    if (ret != MQ_SUCCESS && !negative_ack) {
+      if (qos2_tracked && flow) {
+        flow->release_inbound_qos2(packet->packet_id);
+      }
+      auto handler = handlers_.find(client_id);
+      if (handler != handlers_.end()) {
+        handler->second->close_connection();
+      }
+      finished = true;
+    } else {
+      if (ret != MQ_SUCCESS && qos2_tracked && flow) {
+        flow->release_inbound_qos2(packet->packet_id);
+      }
+      if (packet->qos == 1) {
+        mqtt::PubAckPacket puback(allocator_);
+        puback.type = mqtt::PacketType::PUBACK;
+        puback.packet_id = packet->packet_id;
+        puback.reason_code = ret == MQ_SUCCESS ? mqtt::ReasonCode::Success
+                                               : (ret == MQ_ERR_PUBLISH_QUOTA
+                                                      ? mqtt::ReasonCode::QuotaExceeded
+                                                      : (ret == MQ_ERR_CONNECT_NOT_AUTHORIZED
+                                                             ? mqtt::ReasonCode::NotAuthorized
+                                                             : mqtt::ReasonCode::UnspecifiedError));
+        ret = send_serialized_mqtt_packet(client_id, puback);
+        finished = true;
+      } else if (packet->qos == 2) {
+        mqtt::PubRecPacket pubrec(allocator_);
+        pubrec.type = mqtt::PacketType::PUBREC;
+        pubrec.packet_id = packet->packet_id;
+        pubrec.reason_code = ret == MQ_SUCCESS ? mqtt::ReasonCode::Success
+                                               : (ret == MQ_ERR_PUBLISH_QUOTA
+                                                      ? mqtt::ReasonCode::QuotaExceeded
+                                                      : (ret == MQ_ERR_CONNECT_NOT_AUTHORIZED
+                                                             ? mqtt::ReasonCode::NotAuthorized
+                                                             : mqtt::ReasonCode::UnspecifiedError));
+        ret = send_serialized_mqtt_packet(client_id, pubrec);
+        finished = true;
+      } else {
+        ret = MQ_SUCCESS;
+      }
+    }
   }
-  int ret =
-      publish_message(client_id, topic, payload, packet->qos, packet->retain, packet->properties);
-  const auto protocol = client_protocol_versions_.find(client_id);
-  const bool negative_ack = protocol != client_protocol_versions_.end() && protocol->second >= 5 &&
-                            (packet->qos == 1 || packet->qos == 2) &&
-                            (ret == MQ_ERR_CONNECT_NOT_AUTHORIZED ||
-                             ret == MQ_ERR_AUTH_UNAVAILABLE || ret == MQ_ERR_PUBLISH_QUOTA);
-  if (ret != MQ_SUCCESS && !negative_ack) {
-    if (qos2_tracked && flow)
-      flow->release_inbound_qos2(packet->packet_id);
-    auto handler = handlers_.find(client_id);
-    if (handler != handlers_.end())
-      handler->second->close_connection();
-    return ret;
-  }
-  if (ret != MQ_SUCCESS && qos2_tracked && flow) {
-    flow->release_inbound_qos2(packet->packet_id);
-  }
-
-  if (packet->qos == 1) {
-    mqtt::PubAckPacket puback(allocator_);
-    puback.type = mqtt::PacketType::PUBACK;
-    puback.packet_id = packet->packet_id;
-    puback.reason_code =
-        ret == MQ_SUCCESS
-            ? mqtt::ReasonCode::Success
-            : (ret == MQ_ERR_PUBLISH_QUOTA
-                   ? mqtt::ReasonCode::QuotaExceeded
-                   : (ret == MQ_ERR_CONNECT_NOT_AUTHORIZED ? mqtt::ReasonCode::NotAuthorized
-                                                           : mqtt::ReasonCode::UnspecifiedError));
-    return send_serialized_mqtt_packet(client_id, puback);
-  }
-
-  if (packet->qos == 2) {
-    mqtt::PubRecPacket pubrec(allocator_);
-    pubrec.type = mqtt::PacketType::PUBREC;
-    pubrec.packet_id = packet->packet_id;
-    pubrec.reason_code = ret == MQ_SUCCESS ? mqtt::ReasonCode::Success
-                                           : (ret == MQ_ERR_CONNECT_NOT_AUTHORIZED
-                                                  ? mqtt::ReasonCode::NotAuthorized
-                                                  : mqtt::ReasonCode::UnspecifiedError);
-    return send_serialized_mqtt_packet(client_id, pubrec);
-  }
-
-  return MQ_SUCCESS;
+  return ret;
 }
 
 int WebSocketMQTTBridge::handle_mqtt_pingreq(const std::string& client_id)

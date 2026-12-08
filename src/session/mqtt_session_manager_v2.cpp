@@ -1221,6 +1221,30 @@ void GlobalSessionManager::note_retained_delivery_truncated()
   }
 }
 
+void GlobalSessionManager::note_publish_quota_nack()
+{
+  ProtocolCounters* counters = current_thread_counters();
+  if (counters) {
+    counters->publish_quota_nacks.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void GlobalSessionManager::note_publish_quota_acked_v3()
+{
+  ProtocolCounters* counters = current_thread_counters();
+  if (counters) {
+    counters->publish_quota_acked_v3.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void GlobalSessionManager::note_publish_target_rejects(uint64_t count)
+{
+  ProtocolCounters* counters = current_thread_counters();
+  if (counters && count != 0) {
+    counters->publish_target_rejects.fetch_add(count, std::memory_order_relaxed);
+  }
+}
+
 RetainReplayGuard::RetainReplayGuard(std::atomic<uint32_t>* flag) : flag_(nullptr)
 {
   for (;;) {
@@ -1801,18 +1825,11 @@ int GlobalSessionManager::batch_forward_publish(const std::vector<MQTTString>& t
   return ret;
 }
 
-namespace {
-struct PlannedDelivery
-{
-  MQTTString client_id;
-  uint8_t qos = 0;
-  bool retain = false;
-  uint8_t subscription_qos = 0;
-};
-
-std::vector<PlannedDelivery> plan_subscription_deliveries(
-    const std::vector<SubscriberInfo>& subscribers, const std::string& sender_id,
-    uint8_t message_qos, bool message_retain, bool implicit_no_local)
+std::vector<GlobalSessionManager::PlannedDelivery>
+GlobalSessionManager::plan_subscription_deliveries(const std::vector<SubscriberInfo>& subscribers,
+                                                   const std::string& sender_id,
+                                                   uint8_t message_qos, bool message_retain,
+                                                   bool implicit_no_local)
 {
   std::vector<PlannedDelivery> planned;
   std::unordered_map<std::string, size_t> index;
@@ -1837,29 +1854,14 @@ std::vector<PlannedDelivery> plan_subscription_deliveries(
   }
   return planned;
 }
-}  // namespace
 
-int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
-                                                   const PublishPacket& packet,
-                                                   const MQTTString& sender_client_id)
+int GlobalSessionManager::publish_retained_and_durable(
+    const MQTTString& topic, const PublishPacket& packet, const MQTTString& sender_client_id,
+    const std::string& sender_id, bool expired_now, std::vector<std::string>& persisted_targets,
+    size_t& persisted_count, std::vector<PlannedDelivery>& planned, int& lookup,
+    bool& planned_ready, FanoutResult& fanout)
 {
-  // 入站别名必须在调用前解析，主题已替换，topic_alias 已清零。
-  // 这里继续拒绝未解析的别名，避免空主题或别名进入日志和转发。
-  if (topic.empty() || topic.find('+') != MQTTString::npos ||
-      topic.find('#') != MQTTString::npos || topic.find('\0') != MQTTString::npos ||
-      packet.properties.topic_alias != 0)
-    return MQ_ERR_PUBLISH_TOPIC;
-  const bool expired_now = packet.properties.has_message_expiry_interval &&
-                           packet.properties.message_expiry_interval == 0;
-  if (durable_store_ && packet.qos > 1)
-    return MQ_ERR_PACKET_INVALID;  // This mode advertises maximum QoS 1.
-  std::vector<std::string> persisted_targets;
-  size_t persisted_count = 0;
-  const std::string sender_id = from_mqtt_string(sender_client_id);
-  std::vector<PlannedDelivery> planned;
-  int lookup = MQ_SUCCESS;
-  bool planned_ready = false;
-
+  int ret = MQ_SUCCESS;
   if (packet.retain && retain_store_) {
     const std::string topic_str = from_mqtt_string(topic);
     const bool deleting =
@@ -1879,14 +1881,10 @@ int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
     DurableStore::Result publish_result;
     DurableStore::Result put_result;
     auto fill_lookup = [&]() {
-      if (lookup_done)
-        return;
-      std::vector<SubscriberInfo> subscribers;
-      lookup = find_topic_subscribers(topic, subscribers);
-      if (lookup == MQ_SUCCESS)
-        planned = plan_subscription_deliveries(subscribers, sender_id, packet.qos, packet.retain,
-                                               implicit_no_local_);
-      lookup_done = true;
+      if (!lookup_done) {
+        plan_live_targets(topic, sender_id, packet.qos, packet.retain, planned, lookup);
+        lookup_done = true;
+      }
     };
     for (;;) {
       const bool want_publish = may_publish && durable_store_->has_subscriptions();
@@ -1910,8 +1908,10 @@ int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
           copy.properties = Properties(packet.properties, &wire_allocator);
           copy.properties.topic_alias = 0;
           MQTTBuffer encoded(&wire_allocator);
-          if (serializer.serialize_publish(&copy, encoded) != MQ_SUCCESS)
-            return MQ_ERR_INTERNAL;
+          if (serializer.serialize_publish(&copy, encoded) != MQ_SUCCESS) {
+            ret = MQ_ERR_INTERNAL;
+            break;
+          }
           wire.assign(reinterpret_cast<const char*>(encoded.data()), encoded.size());
           publish_expires = packet.properties.message_expiry_interval
                                 ? DurableStore::now_ms() +
@@ -1920,7 +1920,8 @@ int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
           wire_ready = true;
         } catch (const std::exception& error) {
           LOG_WARN("Persistent publish failed: {}", error.what());
-          return MQ_ERR_INTERNAL;
+          ret = MQ_ERR_INTERNAL;
+          break;
         }
       }
       RetainReplayGuard guard = lock_retain_replay();
@@ -1943,11 +1944,15 @@ int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
         }
         if (!publish_result.ok) {
           LOG_WARN("Persistent publish refused: {}", publish_result.error);
-          return publish_result.quota_exceeded ? MQ_ERR_PUBLISH_QUOTA : MQ_ERR_INTERNAL;
+          ret = publish_result.quota_exceeded ? MQ_ERR_PUBLISH_QUOTA : MQ_ERR_INTERNAL;
+          break;
         }
         publish_done = true;
         persisted_count = publish_result.accepted_targets;
         persisted_targets = publish_result.targets;
+        if (persisted_count > 0) {
+          fanout.durable_accepted = true;
+        }
       }
       if (!memory_done) {
         const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
@@ -1964,8 +1969,10 @@ int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
         }
         if (!deleting) {
           RetainedCopy current;
-          if (retain_store_->peek(topic_str, current, now))
+          if (retain_store_->peek(topic_str, current, now)) {
             installed = current.content.get();
+          }
+          fanout.durable_accepted = true;
         }
         memory_done = true;
         fill_lookup();
@@ -2004,35 +2011,36 @@ int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
           rollback_retained(topic_str, had_previous, previous, installed);
           LOG_WARN("Retained message on topic {} was not durable: {}", topic_str, put_result.error);
           note_retained_not_stored();
-          return put_result.quota_exceeded ? MQ_ERR_PUBLISH_QUOTA : MQ_ERR_INTERNAL;
+          ret = put_result.quota_exceeded ? MQ_ERR_PUBLISH_QUOTA : MQ_ERR_INTERNAL;
+          break;
         }
         put_done = true;
       }
       break;
     }
-    if (put_done)
-      DurableStore::await(put_result);
-    if (publish_done)
-      DurableStore::await(publish_result);
-    if (put_done && !put_result.ok) {
-      rollback_retained(topic_str, had_previous, previous, installed);
-      LOG_WARN("Retained message on topic {} was not durable: {}", topic_str, put_result.error);
-      note_retained_not_stored();
-      return put_result.quota_exceeded ? MQ_ERR_PUBLISH_QUOTA : MQ_ERR_INTERNAL;
+    if (MQ_SUCC(ret)) {
+      if (put_done) {
+        DurableStore::await(put_result);
+      }
+      if (publish_done) {
+        DurableStore::await(publish_result);
+      }
+      if (put_done && !put_result.ok) {
+        rollback_retained(topic_str, had_previous, previous, installed);
+        LOG_WARN("Retained message on topic {} was not durable: {}", topic_str, put_result.error);
+        note_retained_not_stored();
+        ret = put_result.quota_exceeded ? MQ_ERR_PUBLISH_QUOTA : MQ_ERR_INTERNAL;
+      } else if (publish_done && !publish_result.ok) {
+        LOG_WARN("Persistent publish refused: {}", publish_result.error);
+        ret = publish_result.quota_exceeded ? MQ_ERR_PUBLISH_QUOTA : MQ_ERR_INTERNAL;
+      } else {
+        planned_ready = true;
+      }
     }
-    if (publish_done && !publish_result.ok) {
-      LOG_WARN("Persistent publish refused: {}", publish_result.error);
-      return publish_result.quota_exceeded ? MQ_ERR_PUBLISH_QUOTA : MQ_ERR_INTERNAL;
-    }
-    planned_ready = true;
   }
 
-  if (!planned_ready) {
-    std::vector<SubscriberInfo> subscribers;
-    lookup = find_topic_subscribers(topic, subscribers);
-    if (lookup == MQ_SUCCESS)
-      planned = plan_subscription_deliveries(subscribers, sender_id, packet.qos, packet.retain,
-                                             implicit_no_local_);
+  if (MQ_SUCC(ret) && !planned_ready) {
+    plan_live_targets(topic, sender_id, packet.qos, packet.retain, planned, lookup);
     if (durable_store_ && !expired_now && packet.qos == 1 && durable_store_->has_subscriptions()) {
       try {
         MQTTAllocator wire_allocator("durable_publish", MQTTMemoryTag::MEM_TAG_SESSION_MANAGER,
@@ -2050,39 +2058,60 @@ int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
         copy.properties = Properties(packet.properties, &wire_allocator);
         copy.properties.topic_alias = 0;
         MQTTBuffer encoded(&wire_allocator);
-        if (serializer.serialize_publish(&copy, encoded) != MQ_SUCCESS)
-          return MQ_ERR_INTERNAL;
-        int64_t expires =
-            packet.properties.message_expiry_interval
-                ? DurableStore::now_ms() + int64_t(packet.properties.message_expiry_interval) * 1000
-                : 0;
-        auto result = durable_store_->publish(
-            from_mqtt_string(topic),
-            std::string(reinterpret_cast<const char*>(encoded.data()), encoded.size()),
-            from_mqtt_string(sender_client_id), expires, implicit_no_local_);
-        if (!result.ok) {
-          LOG_WARN("Persistent publish refused: {}", result.error);
-          return result.quota_exceeded ? MQ_ERR_PUBLISH_QUOTA : MQ_ERR_INTERNAL;
+        if (serializer.serialize_publish(&copy, encoded) != MQ_SUCCESS) {
+          ret = MQ_ERR_INTERNAL;
+        } else {
+          int64_t expires = packet.properties.message_expiry_interval
+                                ? DurableStore::now_ms() +
+                                      int64_t(packet.properties.message_expiry_interval) * 1000
+                                : 0;
+          auto result = durable_store_->publish(
+              from_mqtt_string(topic),
+              std::string(reinterpret_cast<const char*>(encoded.data()), encoded.size()),
+              from_mqtt_string(sender_client_id), expires, implicit_no_local_);
+          if (!result.ok) {
+            LOG_WARN("Persistent publish refused: {}", result.error);
+            ret = result.quota_exceeded ? MQ_ERR_PUBLISH_QUOTA : MQ_ERR_INTERNAL;
+          } else {
+            persisted_count = result.accepted_targets;
+            persisted_targets = std::move(result.targets);
+            if (persisted_count > 0) {
+              fanout.durable_accepted = true;
+            }
+          }
         }
-        persisted_count = result.accepted_targets;
-        persisted_targets = std::move(result.targets);
       } catch (const std::exception& error) {
         LOG_WARN("Persistent publish failed: {}", error.what());
-        return MQ_ERR_INTERNAL;
+        ret = MQ_ERR_INTERNAL;
       }
     }
   }
-  if (expired_now)
-    return 0;
-  int ret = lookup;
-  if (MQ_FAIL(ret)) {
-    LOG_ERROR("Failed to find subscribers for topic: {}", from_mqtt_string(topic));
-    return 0;
-  }
+  return ret;
+}
 
-  if (planned.empty())
-    return int(persisted_count);
-  int forwarded_count = int(persisted_count);
+int GlobalSessionManager::plan_live_targets(const MQTTString& topic, const std::string& sender_id,
+                                            uint8_t message_qos, bool message_retain,
+                                            std::vector<PlannedDelivery>& planned, int& lookup)
+{
+  int ret = MQ_SUCCESS;
+  std::vector<SubscriberInfo> subscribers;
+  lookup = find_topic_subscribers(topic, subscribers);
+  if (lookup == MQ_SUCCESS) {
+    planned = plan_subscription_deliveries(subscribers, sender_id, message_qos, message_retain,
+                                           implicit_no_local_);
+  }
+  return ret;
+}
+
+int GlobalSessionManager::fanout_live_targets(const MQTTString& topic, const PublishPacket& packet,
+                                              const MQTTString& sender_client_id,
+                                              const std::vector<std::string>& persisted_targets,
+                                              size_t persisted_count,
+                                              const std::vector<PlannedDelivery>& planned,
+                                              int& forwarded_count, FanoutResult& fanout)
+{
+  int ret = MQ_SUCCESS;
+  forwarded_count = int(persisted_count);
   try {
     // Previously every recipient copied the payload using the publisher's
     // 1-MiB allocator. A single 4-KiB publish to 500 recipients could exhaust
@@ -2094,8 +2123,10 @@ int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
     std::unordered_map<uint8_t, SharedMessageContentPtr> shaped;
     for (const PlannedDelivery& delivery : planned) {
       const std::string target = from_mqtt_string(delivery.client_id);
-      if (std::binary_search(persisted_targets.begin(), persisted_targets.end(), target))
+      if (std::binary_search(persisted_targets.begin(), persisted_targets.end(), target)) {
         continue;
+      }
+      ++fanout.matched;
       SharedMessageContentPtr outbound = content;
       if (delivery.qos != packet.qos || delivery.retain != packet.retain) {
         const uint8_t key = static_cast<uint8_t>((delivery.qos << 1) | (delivery.retain ? 1 : 0));
@@ -2110,18 +2141,78 @@ int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
           outbound = found->second;
         }
       }
-      if (forward_publish_shared(delivery.client_id, outbound) == MQ_SUCCESS)
+      const int one = forward_publish_shared(delivery.client_id, outbound);
+      if (one == MQ_SUCCESS) {
         ++forwarded_count;
+        ++fanout.accepted;
+      } else if (one == MQ_ERR_QUEUE_FULL) {
+        ++fanout.rejected_quota;
+        note_publish_target_rejects(1);
+      } else if (one == MQ_ERR_NOT_FOUND_V2) {
+        ++fanout.unavailable;
+      }
     }
   } catch (const std::bad_alloc&) {
     LOG_WARN("Insufficient memory while queuing PUBLISH fanout");
-    return MQ_ERR_MEMORY_ALLOC;
+    ret = MQ_ERR_MEMORY_ALLOC;
   }
+  if (MQ_SUCC(ret)) {
+    LOG_DEBUG("Forwarded PUBLISH message to {} subscribers for topic: {}", forwarded_count,
+              from_mqtt_string(topic));
+  }
+  return ret;
+}
 
-  LOG_DEBUG("Forwarded PUBLISH message to {} subscribers for topic: {}", forwarded_count,
-            from_mqtt_string(topic));
+int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
+                                                   const PublishPacket& packet,
+                                                   const MQTTString& sender_client_id)
+{
+  FanoutResult fanout;
+  return forward_publish_by_topic(topic, packet, sender_client_id, fanout);
+}
 
-  return forwarded_count;
+int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
+                                                   const PublishPacket& packet,
+                                                   const MQTTString& sender_client_id,
+                                                   FanoutResult& fanout)
+{
+  // 入站别名必须在调用前解析，主题已替换，topic_alias 已清零。
+  // 这里继续拒绝未解析的别名，避免空主题或别名进入日志和转发。
+  int ret = MQ_SUCCESS;
+  fanout = FanoutResult();
+  if (topic.empty() || topic.find('+') != MQTTString::npos || topic.find('#') != MQTTString::npos ||
+      topic.find('\0') != MQTTString::npos || packet.properties.topic_alias != 0) {
+    ret = MQ_ERR_PUBLISH_TOPIC;
+  } else if (durable_store_ && packet.qos > 1) {
+    // This mode advertises maximum QoS 1.
+    ret = MQ_ERR_PACKET_INVALID;
+  } else {
+    const bool expired_now = packet.properties.has_message_expiry_interval &&
+                             packet.properties.message_expiry_interval == 0;
+    std::vector<std::string> persisted_targets;
+    size_t persisted_count = 0;
+    const std::string sender_id = from_mqtt_string(sender_client_id);
+    std::vector<PlannedDelivery> planned;
+    int lookup = MQ_SUCCESS;
+    bool planned_ready = false;
+    int forwarded_count = 0;
+    if (MQ_FAIL(publish_retained_and_durable(topic, packet, sender_client_id, sender_id,
+                                             expired_now, persisted_targets, persisted_count,
+                                             planned, lookup, planned_ready, fanout))) {
+    } else if (expired_now) {
+      ret = 0;
+    } else if (MQ_FAIL(lookup)) {
+      LOG_ERROR("Failed to find subscribers for topic: {}", from_mqtt_string(topic));
+      ret = 0;
+    } else if (planned.empty()) {
+      ret = int(persisted_count);
+    } else if (MQ_FAIL(fanout_live_targets(topic, packet, sender_client_id, persisted_targets,
+                                           persisted_count, planned, forwarded_count, fanout))) {
+    } else {
+      ret = forwarded_count;
+    }
+  }
+  return ret;
 }
 
 int GlobalSessionManager::forward_publish_by_topic_shared(const MQTTString& topic,
@@ -2969,9 +3060,18 @@ int GlobalSessionManager::unsubscribe_topic_cluster(const MQTTString& topic_filt
 int GlobalSessionManager::forward_publish_via_router(const MQTTString& topic, const PublishPacket& packet,
                                                     const MQTTString& sender_client_id)
 {
+  FanoutResult fanout;
+  return forward_publish_via_router(topic, packet, sender_client_id, fanout);
+}
+
+int GlobalSessionManager::forward_publish_via_router(const MQTTString& topic,
+                                                     const PublishPacket& packet,
+                                                     const MQTTString& sender_client_id,
+                                                     FanoutResult& fanout)
+{
   int ret = MQ_SUCCESS;
   int delivered_count = 0;
-  ret = forward_publish_cluster(topic, packet, sender_client_id, delivered_count);
+  ret = forward_publish_cluster(topic, packet, sender_client_id, delivered_count, fanout);
   return ret;
 }
 
@@ -2980,6 +3080,15 @@ int GlobalSessionManager::forward_publish_cluster(const MQTTString& topic,
                                                   const MQTTString& sender_client_id,
                                                   int& delivered_count)
 {
+  FanoutResult fanout;
+  return forward_publish_cluster(topic, packet, sender_client_id, delivered_count, fanout);
+}
+
+int GlobalSessionManager::forward_publish_cluster(const MQTTString& topic,
+                                                  const PublishPacket& packet,
+                                                  const MQTTString& sender_client_id,
+                                                  int& delivered_count, FanoutResult& fanout)
+{
   int ret = MQ_SUCCESS;
   MQTTRouterRpcClient::RoutePublishRequest request(global_allocator_);
   MQTTRouterRpcClient::RouteTargetVector targets{
@@ -2987,7 +3096,7 @@ int GlobalSessionManager::forward_publish_cluster(const MQTTString& topic,
   bool router_enabled = false;
   bool strict_cluster_mode = false;
 
-  delivered_count = forward_publish_by_topic(topic, packet, sender_client_id);
+  delivered_count = forward_publish_by_topic(topic, packet, sender_client_id, fanout);
   router_enabled = (router_client_.get() != NULL);
   strict_cluster_mode = cluster_config_.cluster_enabled;
   if (!router_enabled) {
@@ -3042,6 +3151,9 @@ int GlobalSessionManager::forward_publish_cluster(const MQTTString& topic,
                                                     expiry_deadline_unix_ms);
           if (MQ_SUCCESS == ret) {
             delivered_count += remote_delivered_count;
+            fanout.remote_forwarded = true;
+            fanout.accepted +=
+                remote_delivered_count > 0 ? static_cast<uint32_t>(remote_delivered_count) : 1;
           }
         }
       }
