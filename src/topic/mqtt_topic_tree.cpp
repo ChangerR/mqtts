@@ -940,7 +940,7 @@ int ConcurrentTopicTree::find_subscribers(const MQTTString& topic, TopicMatchRes
     if (!result.subscribers.empty()) {
       std::sort(result.subscribers.begin(), result.subscribers.end(),
                 [](const SubscriberInfo& a, const SubscriberInfo& b) {
-                  return from_mqtt_string(a.client_id) < from_mqtt_string(b.client_id);
+                  return a.client_id < b.client_id;
                 });
       result.subscribers.erase(std::unique(result.subscribers.begin(), result.subscribers.end()),
                                result.subscribers.end());
