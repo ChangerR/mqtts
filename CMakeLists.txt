@@ -132,6 +132,7 @@ protobuf_generate_cpp(MQTT_FORWARDING_PROTO_SRCS MQTT_FORWARDING_PROTO_HDRS src/
 
 add_library(mqtt_runtime STATIC
     src/runtime/libco_runtime.cpp
+    src/runtime/mqtt_event_notifier.cpp
 )
 
 target_include_directories(mqtt_runtime PUBLIC
