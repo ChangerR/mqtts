@@ -256,7 +256,8 @@ void ProcessMonitor::print_process_stats(const ProcessStats& stats)
       "connect_timeouts={} session_takeovers={} malformed_packet_disconnects={} "
       "outbound_packet_size_drops={} inflight_window_delays={} wills_published={} "
       "wills_rejected={} retained_messages={} retained_bytes={} retained_not_stored={} "
-      "retained_delivery_truncated={}",
+      "retained_delivery_truncated={} publish_quota_nacks={} publish_quota_acked_v3={} "
+      "publish_target_rejects={}",
       stats.protocol.publish_received, stats.protocol.publish_received_bytes,
       stats.protocol.publish_sent, stats.protocol.publish_sent_bytes, stats.protocol.bytes_received,
       stats.protocol.bytes_sent, stats.protocol.keepalive_timeouts, stats.protocol.connect_timeouts,
@@ -264,7 +265,9 @@ void ProcessMonitor::print_process_stats(const ProcessStats& stats)
       stats.protocol.outbound_packet_size_drops, stats.protocol.inflight_window_delays,
       stats.protocol.wills_published, stats.protocol.wills_rejected,
       stats.protocol.retained_messages, stats.protocol.retained_bytes,
-      stats.protocol.retained_not_stored, stats.protocol.retained_delivery_truncated);
+      stats.protocol.retained_not_stored, stats.protocol.retained_delivery_truncated,
+      stats.protocol.publish_quota_nacks, stats.protocol.publish_quota_acked_v3,
+      stats.protocol.publish_target_rejects);
 }
 
 std::string ProcessMonitor::format_bytes(size_t bytes)
@@ -400,7 +403,10 @@ std::string ProcessMonitor::generate_json_stats(const ProcessStats& stats)
   json << "    \"retained_bytes\": " << stats.protocol.retained_bytes << ",\n";
   json << "    \"retained_not_stored\": " << stats.protocol.retained_not_stored << ",\n";
   json << "    \"retained_delivery_truncated\": " << stats.protocol.retained_delivery_truncated
-       << "\n";
+       << ",\n";
+  json << "    \"publish_quota_nacks\": " << stats.protocol.publish_quota_nacks << ",\n";
+  json << "    \"publish_quota_acked_v3\": " << stats.protocol.publish_quota_acked_v3 << ",\n";
+  json << "    \"publish_target_rejects\": " << stats.protocol.publish_target_rejects << "\n";
   json << "  },\n";
 
   // 事件转发统计

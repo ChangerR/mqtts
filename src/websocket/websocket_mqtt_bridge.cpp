@@ -1037,13 +1037,30 @@ int WebSocketMQTTBridge::publish_message(const std::string& client_id, const std
 
     mqtt::MQTTString mqtt_topic = mqtt::to_mqtt_string(topic, allocator_);
     mqtt::MQTTString mqtt_client_id = mqtt::to_mqtt_string(client_id, allocator_);
+    mqtt::FanoutResult fanout;
     const int forward_ret =
-        session_manager_->forward_publish_by_topic(mqtt_topic, packet, mqtt_client_id);
-    if (forward_ret >= 0) {
-      stats_.mqtt_messages_sent++;
-      ret = MQ_SUCCESS;  // Session manager returns the recipient count.
-    } else {
+        session_manager_->forward_publish_by_topic(mqtt_topic, packet, mqtt_client_id, fanout);
+    const auto protocol = client_protocol_versions_.find(client_id);
+    const int version = protocol == client_protocol_versions_.end() ? 0 : protocol->second;
+    const bool v5 = version >= 5;
+    const bool all_quota_rejected = fanout.matched > 0 && fanout.accepted == 0 &&
+                                    fanout.rejected_quota > 0 && !fanout.durable_accepted;
+    const bool quota_disconnect = effective_limits().v3_quota_exceeded_action == "disconnect";
+    if (forward_ret < 0) {
       ret = forward_ret;
+      if (forward_ret == MQ_ERR_PUBLISH_QUOTA && v5 && qos >= 1) {
+        session_manager_->note_publish_quota_nack();
+      }
+    } else if (all_quota_rejected && v5 && qos >= 1) {
+      session_manager_->note_publish_quota_nack();
+      ret = MQ_ERR_PUBLISH_QUOTA;
+    } else if (all_quota_rejected && !v5 && quota_disconnect) {
+      ret = MQ_ERR_PUBLISH_QUOTA;
+    } else if (all_quota_rejected && !v5 && qos >= 1) {
+      session_manager_->note_publish_quota_acked_v3();
+      stats_.mqtt_messages_sent++;
+    } else {
+      stats_.mqtt_messages_sent++;
     }
   }
   return ret;
@@ -1463,9 +1480,11 @@ int WebSocketMQTTBridge::handle_mqtt_publish_packet(const std::string& client_id
         pubrec.type = mqtt::PacketType::PUBREC;
         pubrec.packet_id = packet->packet_id;
         pubrec.reason_code = ret == MQ_SUCCESS ? mqtt::ReasonCode::Success
-                                               : (ret == MQ_ERR_CONNECT_NOT_AUTHORIZED
-                                                      ? mqtt::ReasonCode::NotAuthorized
-                                                      : mqtt::ReasonCode::UnspecifiedError);
+                                               : (ret == MQ_ERR_PUBLISH_QUOTA
+                                                      ? mqtt::ReasonCode::QuotaExceeded
+                                                      : (ret == MQ_ERR_CONNECT_NOT_AUTHORIZED
+                                                             ? mqtt::ReasonCode::NotAuthorized
+                                                             : mqtt::ReasonCode::UnspecifiedError));
         ret = send_serialized_mqtt_packet(client_id, pubrec);
         finished = true;
       } else {
