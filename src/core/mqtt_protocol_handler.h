@@ -240,6 +240,8 @@ class MQTTProtocolHandler
   bool will_present_ = false;
   bool will_settled_ = false;
   bool will_discard_ = false;
+  // 仅属主线程访问。收到 DISCONNECT 包之后，读侧关闭不再按异常打日志。
+  bool disconnect_received_ = false;
   uint8_t will_qos_ = 0;
   bool will_retain_ = false;
   uint32_t will_delay_seconds_ = 0;

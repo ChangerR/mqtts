@@ -237,6 +237,16 @@ target_include_directories(test_phase0_baseline PRIVATE ${TEST_INCLUDE_DIRS} ${Y
 target_compile_definitions(test_phase0_baseline PRIVATE MQTTS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(test_phase0_baseline PRIVATE mqtt_runtime mqtt_parser mqtt_router mqtt_auth tcmalloc_minimal gtest pthread dl -Wl,-Bstatic ${YAML_CPP_STATIC_LIBRARIES} -Wl,-Bdynamic)
 add_test(NAME test_phase0_baseline COMMAND test_phase0_baseline)
+add_executable(test_mqtt_logger test_mqtt_logger.cpp)
+target_include_directories(test_mqtt_logger PRIVATE ${TEST_INCLUDE_DIRS} ${YAML_CPP_INCLUDE_DIRS})
+target_link_libraries(test_mqtt_logger PRIVATE mqtt_runtime mqtt_parser tcmalloc_minimal gtest pthread dl -Wl,-Bstatic ${YAML_CPP_STATIC_LIBRARIES} -Wl,-Bdynamic)
+add_test(NAME test_mqtt_logger COMMAND test_mqtt_logger)
+
+add_executable(test_mqtt_config test_mqtt_config.cpp)
+target_include_directories(test_mqtt_config PRIVATE ${TEST_INCLUDE_DIRS} ${YAML_CPP_INCLUDE_DIRS})
+target_link_libraries(test_mqtt_config PRIVATE mqtt_runtime mqtt_parser tcmalloc_minimal gtest pthread dl -Wl,-Bstatic ${YAML_CPP_STATIC_LIBRARIES} -Wl,-Bdynamic)
+add_test(NAME test_mqtt_config COMMAND test_mqtt_config)
+
 add_executable(test_phase0_memory_send test_phase0_memory_send.cpp)
 target_include_directories(test_phase0_memory_send PRIVATE ${TEST_INCLUDE_DIRS})
 target_link_libraries(test_phase0_memory_send PRIVATE mqtt_runtime mqtt_parser tcmalloc_minimal gtest pthread dl)

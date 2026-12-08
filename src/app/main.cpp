@@ -36,13 +36,16 @@ int run_mqtt_server(const mqtt::Config& config)
     if (ret == MQ_SUCCESS) {
       std::vector<std::thread> threads;
       // 预注册线程数量和预期客户端数量
-      session_manager.pre_register_threads(config.server.thread_count,
+      const int thread_count = config.effective_thread_count();
+      session_manager.pre_register_threads(static_cast<size_t>(thread_count),
                                            config.server.max_connections);
 
-      LOG_INFO("Session manager initialized for {} threads, {} max clients",
-               config.server.thread_count, config.server.max_connections);
+      LOG_INFO("Session manager initialized for {} threads, {} max clients", thread_count,
+               config.server.max_connections);
 
-      MQTTServer server(config.server, config.memory, mqtt::ProtocolLimits::from_config(config));
+      mqtt::ServerConfig server_config = config.server;
+      server_config.thread_count = thread_count;
+      MQTTServer server(server_config, config.memory, mqtt::ProtocolLimits::from_config(config));
       server.set_auth_manager(auth_manager.get());
 
       LOG_INFO("Starting MQTT server on {}:{}", config.server.bind_address, config.server.port);
@@ -51,8 +54,8 @@ int run_mqtt_server(const mqtt::Config& config)
         LOG_ERROR("Failed to start MQTT server, error code: {}", ret);
         ret = 1;
       } else {
-        if (config.server.thread_count > 1) {
-          for (int i = 0; i < config.server.thread_count; i++) {
+        if (thread_count > 1) {
+          for (int i = 0; i < thread_count; i++) {
             threads.push_back(std::thread([&] {
               // 每个工作线程启动时注册到会话管理器
               std::thread::id thread_id = std::this_thread::get_id();
@@ -122,7 +125,7 @@ int run_mqtt_server(const mqtt::Config& config)
           LOG_INFO("Process monitor disabled by configuration");
         }
 
-        if (config.server.thread_count == 1) {
+        if (thread_count == 1) {
           server.run();
         }
 
@@ -241,7 +244,7 @@ int main(int argc, char* argv[])
   LOG_INFO("  服务器地址: {}", config.server.bind_address);
   LOG_INFO("  监听端口: {}", config.server.port);
   LOG_INFO("  最大连接数: {}", config.server.max_connections);
-  LOG_INFO("  线程数: {}", config.server.thread_count);
+  LOG_INFO("  线程数: {}", config.effective_thread_count());
   LOG_INFO("  最大包大小: {} bytes", config.mqtt.max_packet_size);
   LOG_INFO("  保活上限: {} seconds", config.mqtt.keep_alive_max);
   LOG_INFO("  CONNECT 超时: {} seconds", config.mqtt.connect_timeout_seconds);
