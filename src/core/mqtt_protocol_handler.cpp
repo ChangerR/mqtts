@@ -77,23 +77,19 @@ MQTTProtocolHandler::MQTTProtocolHandler(MQTTAllocator* allocator)
       client_keep_alive_(0),
       client_requested_session_expiry_(false)
 {
-  // Allocate initial buffer
   buffer_ = (char*)allocator_->allocate(INITIAL_BUFFER_SIZE);
   if (!buffer_) {
     LOG_ERROR("Failed to allocate initial buffer");
-    return;
-  }
-  current_buffer_size_ = INITIAL_BUFFER_SIZE;
+  } else {
+    current_buffer_size_ = INITIAL_BUFFER_SIZE;
 
-  // Create parser
-  parser_ = new (allocator_->allocate(sizeof(MQTTParser))) MQTTParser(allocator_);
-  if (parser_) {
-    parser_->set_protocol_version_hint(5);
-  }
+    parser_ = new (allocator_->allocate(sizeof(MQTTParser))) MQTTParser(allocator_);
+    if (parser_) {
+      parser_->set_protocol_version_hint(5);
+    }
 
-  // Create serialize buffer
-  serialize_buffer_ =
-      new (allocator_->allocate(sizeof(MQTTBuffer))) MQTTBuffer(allocator_);
+    serialize_buffer_ = new (allocator_->allocate(sizeof(MQTTBuffer))) MQTTBuffer(allocator_);
+  }
 }
 
 MQTTProtocolHandler::~MQTTProtocolHandler()
@@ -350,39 +346,35 @@ int MQTTProtocolHandler::process()
 
 int MQTTProtocolHandler::ensure_buffer_size(size_t needed_size)
 {
+  int ret = MQ_SUCCESS;
   const size_t limit = inbound_packet_limit();
   if (needed_size > limit || bytes_read_ > limit || bytes_read_ > limit - needed_size) {
     LOG_ERROR("Packet exceeds {} byte limit from client {}:{}", limit, client_ip_.c_str(),
               client_port_);
-    return MQ_ERR_PACKET_TOO_LARGE;
-  }
-  if (bytes_read_ + needed_size > current_buffer_size_) {
+    ret = MQ_ERR_PACKET_TOO_LARGE;
+  } else if (bytes_read_ + needed_size > current_buffer_size_) {
     // Remaining Length reveals the complete body size at once. It may need
     // more than a single doubling even when it is well below the packet cap.
     const size_t capped = std::max(limit, current_buffer_size_);
     const size_t new_size = std::max(bytes_read_ + needed_size,
                                     std::min(current_buffer_size_ * 2, capped));
 
-    // Allocate new buffer
     char* new_buffer = (char*)allocator_->allocate(new_size);
     if (!new_buffer) {
       LOG_ERROR("Failed to resize buffer for client {}:{} (new size: {})", client_ip_.c_str(),
                 client_port_, new_size);
-      return MQ_ERR_MEMORY_ALLOC;
+      ret = MQ_ERR_MEMORY_ALLOC;
+    } else {
+      memcpy(new_buffer, buffer_, bytes_read_);
+      allocator_->deallocate(buffer_, current_buffer_size_);
+      buffer_ = new_buffer;
+      current_buffer_size_ = new_size;
+
+      LOG_DEBUG("Buffer resized to {} bytes for client {}:{}", new_size, client_ip_.c_str(),
+                client_port_);
     }
-
-    // Copy existing data
-    memcpy(new_buffer, buffer_, bytes_read_);
-
-    // Free old buffer and update pointer
-    allocator_->deallocate(buffer_, current_buffer_size_);
-    buffer_ = new_buffer;
-    current_buffer_size_ = new_size;
-
-    LOG_DEBUG("Buffer resized to {} bytes for client {}:{}", new_size, client_ip_.c_str(),
-              client_port_);
   }
-  return MQ_SUCCESS;
+  return ret;
 }
 
 void MQTTProtocolHandler::release_grown_read_buffer()
@@ -402,103 +394,88 @@ void MQTTProtocolHandler::release_grown_read_buffer()
 
 int MQTTProtocolHandler::read_packet()
 {
-  // Check if socket is still valid
+  int ret = MQ_SUCCESS;
+
   if (!socket_->is_connected()) {
     LOG_WARN("Client {}:{} disconnected", client_ip_.c_str(), client_port_);
-    return MQ_ERR_SOCKET;
-  }
-
-  // Try to receive data. 截止时间到了就返回，不再忽略等待结果。
-  int len = bytes_needed_;
-  int ret = socket_->recv(buffer_ + bytes_read_, len, watch_.recv_deadline_ms());
-  if (MQ_FAIL(ret)) {
-    if (ret == MQ_ERR_SOCKET_RECV) {
-      LOG_WARN("Client {}:{} recv error, closing connection", client_ip_.c_str(), client_port_);
+    ret = MQ_ERR_SOCKET;
+  } else {
+    // 截止时间到了就返回，不再忽略等待结果。
+    int len = bytes_needed_;
+    ret = socket_->recv(buffer_ + bytes_read_, len, watch_.recv_deadline_ms());
+    if (MQ_FAIL(ret)) {
+      if (ret == MQ_ERR_SOCKET_RECV) {
+        LOG_WARN("Client {}:{} recv error, closing connection", client_ip_.c_str(), client_port_);
+      } else {
+        LOG_WARN("Client {}:{} disconnected unexpectedly", client_ip_.c_str(), client_port_);
+      }
+    } else if (len == 0) {
+      LOG_WARN("Client {}:{} closed connection", client_ip_.c_str(), client_port_);
+      ret = MQ_ERR_SOCKET;
     } else {
-      LOG_WARN("Client {}:{} disconnected unexpectedly", client_ip_.c_str(), client_port_);
-    }
-    return ret;
-  }
+      bytes_read_ += len;
 
-  // Check if connection closed
-  if (len == 0) {
-    LOG_WARN("Client {}:{} closed connection", client_ip_.c_str(), client_port_);
-    return MQ_ERR_SOCKET;
-  }
-
-  // Update bytes read
-  bytes_read_ += len;
-
-  // Process received data based on current state
-  switch (state_) {
-    case ReadState::READ_HEADER: {
-      if (bytes_read_ >= 1) {
-        packet_type_ = buffer_[0] & 0xF0;  // Get packet type
-        state_ = ReadState::READ_REMAINING;
-        bytes_needed_ = 1;  // Start reading remaining length
-        // 保留header，不重置bytes_read_
-      } else {
-        // Still need more data for header
-        bytes_needed_ = 1 - bytes_read_;
-      }
-      break;
-    }
-
-    case ReadState::READ_REMAINING: {
-      if (bytes_read_ > 1) {  // 至少有header + 1字节的remaining length
-        // 计算当前正在处理的remaining length字节的索引
-        int remaining_length_index = bytes_read_ - 1 - 1;  // -1 for header, -1 for 0-based index
-        uint8_t byte = buffer_[bytes_read_ - 1];
-
-        // 重置remaining_length_在读取第一个remaining length字节时
-        if (remaining_length_index == 0) {
-          remaining_length_ = 0;
-        }
-
-        remaining_length_ += (byte & 0x7F) * (1 << (7 * remaining_length_index));
-
-        if ((byte & 0x80) == 0) {
-          // Check if remaining length is too large
-          const size_t limit = inbound_packet_limit();
-          if (remaining_length_ > limit || bytes_read_ > limit ||
-              bytes_read_ > limit - remaining_length_) {
-            LOG_ERROR("Packet too large from client {}:{} (size: {}, max: {})", client_ip_.c_str(),
-                      client_port_, static_cast<size_t>(remaining_length_) + bytes_read_, limit);
-            return MQ_ERR_PACKET_TOO_LARGE;
+      switch (state_) {
+        case ReadState::READ_HEADER: {
+          if (bytes_read_ >= 1) {
+            packet_type_ = buffer_[0] & 0xF0;
+            state_ = ReadState::READ_REMAINING;
+            bytes_needed_ = 1;
+          } else {
+            bytes_needed_ = 1 - bytes_read_;
           }
-          // Remaining length complete
-          header_size_ = bytes_read_;  // 记录header + remaining length的总大小
-          state_ = ReadState::READ_PAYLOAD;
-          bytes_needed_ = remaining_length_;
-          // 保留header和remaining length，不重置bytes_read_
-        } else if (remaining_length_index >= 3) {
-          // Invalid remaining length (more than 4 bytes)
-          LOG_ERROR("Invalid remaining length from client {}:{}", client_ip_.c_str(), client_port_);
-          return MQ_ERR_PACKET_INVALID;
-        } else {
-          // Need more bytes for remaining length
-          bytes_needed_ = 1;
+          break;
         }
-      } else {
-        // Still need more data for remaining length
-        bytes_needed_ = 1;
-      }
-      break;
-    }
 
-    case ReadState::READ_PAYLOAD: {
-      // 计算已读取的payload字节数
-      size_t payload_read = bytes_read_ - header_size_;
-      if (payload_read < remaining_length_) {
-        // Still need more data for payload
-        bytes_needed_ = remaining_length_ - payload_read;
+        case ReadState::READ_REMAINING: {
+          if (bytes_read_ > 1) {
+            int remaining_length_index = bytes_read_ - 1 - 1;
+            uint8_t byte = buffer_[bytes_read_ - 1];
+
+            if (remaining_length_index == 0) {
+              remaining_length_ = 0;
+            }
+
+            remaining_length_ += (byte & 0x7F) * (1 << (7 * remaining_length_index));
+
+            if ((byte & 0x80) == 0) {
+              const size_t limit = inbound_packet_limit();
+              if (remaining_length_ > limit || bytes_read_ > limit ||
+                  bytes_read_ > limit - remaining_length_) {
+                LOG_ERROR("Packet too large from client {}:{} (size: {}, max: {})",
+                          client_ip_.c_str(), client_port_,
+                          static_cast<size_t>(remaining_length_) + bytes_read_, limit);
+                ret = MQ_ERR_PACKET_TOO_LARGE;
+              } else {
+                header_size_ = bytes_read_;
+                state_ = ReadState::READ_PAYLOAD;
+                bytes_needed_ = remaining_length_;
+              }
+            } else if (remaining_length_index >= 3) {
+              LOG_ERROR("Invalid remaining length from client {}:{}", client_ip_.c_str(),
+                        client_port_);
+              ret = MQ_ERR_PACKET_INVALID;
+            } else {
+              bytes_needed_ = 1;
+            }
+          } else {
+            bytes_needed_ = 1;
+          }
+          break;
+        }
+
+        case ReadState::READ_PAYLOAD: {
+          size_t payload_read = bytes_read_ - header_size_;
+          if (payload_read < remaining_length_) {
+            bytes_needed_ = remaining_length_ - payload_read;
+          }
+          break;
+        }
       }
-      // Packet will be parsed in the main loop when complete
-      break;
     }
   }
 
-  return MQ_SUCCESS;
+  return ret;
 }
 
 const ProtocolLimits& MQTTProtocolHandler::effective_limits() const
@@ -725,150 +702,150 @@ class ParsedPacketGuard
 
 int MQTTProtocolHandler::parse_packet()
 {
+  int ret = MQ_SUCCESS;
   if (session_manager_) {
     session_manager_->note_bytes_received(bytes_read_);
   }
 
-  // Complete packet received, parse it
   Packet* packet = nullptr;
   LOG_DEBUG("Parsing packet from client {}:{}, type: 0x{:02x}, size: {}", client_ip_.c_str(),
             client_port_, packet_type_, bytes_read_);
 
-  int ret = parser_->parse_packet(reinterpret_cast<const uint8_t*>(buffer_), bytes_read_, &packet);
+  ret = parser_->parse_packet(reinterpret_cast<const uint8_t*>(buffer_), bytes_read_, &packet);
   if (ret != 0) {
     LOG_ERROR("Failed to parse MQTT packet from client {}:{}, {}, error: {}", client_ip_.c_str(),
               client_port_, bytes_read_, mqtt_error_string(ret));
-    if (ret == MQ_ERR_PACKET_TYPE || ret == MQ_ERR_PROTOCOL || ret == MQ_ERR_MEMORY_ALLOC) {
-      return ret;
+    if (ret != MQ_ERR_PACKET_TYPE && ret != MQ_ERR_PROTOCOL && ret != MQ_ERR_MEMORY_ALLOC) {
+      ret = MQ_ERR_PACKET_INVALID;
     }
-    return MQ_ERR_PACKET_INVALID;
-  }
-
-  const auto packet_now = ConnectionWatch::now();
-  watch_.observe_packet(packet_now);
-
-  LOG_DEBUG("Successfully parsed packet type: 0x{:02x} from client {}:{}",
-            static_cast<uint8_t>(packet->type), client_ip_.c_str(), client_port_);
-
-  release_grown_read_buffer();
-
-  // The guard also runs when a handler throws std::bad_alloc on the connection budget.
-  ParsedPacketGuard guard(allocator_, packet);
-
-  // Handle packet based on type
-  switch (packet->type) {
-    case PacketType::CONNECT: {
-      LOG_DEBUG("Processing CONNECT packet from client {}:{}", client_ip_.c_str(), client_port_);
-      ConnectPacket* connect = reinterpret_cast<ConnectPacket*>(packet);
-      ret = handle_connect(connect);
-      break;
-    }
-    case PacketType::CONNACK: {
-      LOG_DEBUG("Processing CONNACK packet from client {}:{}", client_ip_.c_str(), client_port_);
-      ConnAckPacket* connack = reinterpret_cast<ConnAckPacket*>(packet);
-      ret = handle_connack(connack);
-      break;
-    }
-    case PacketType::PUBLISH: {
-      LOG_DEBUG("Processing PUBLISH packet from client {}:{}", client_ip_.c_str(), client_port_);
-      PublishPacket* publish = reinterpret_cast<PublishPacket*>(packet);
-      ret = handle_publish(publish);
-      break;
-    }
-    case PacketType::PUBACK: {
-      LOG_DEBUG("Processing PUBACK packet from client {}:{}", client_ip_.c_str(), client_port_);
-      PubAckPacket* puback = reinterpret_cast<PubAckPacket*>(packet);
-      ret = handle_puback(puback);
-      break;
-    }
-    case PacketType::PUBREC: {
-      LOG_DEBUG("Processing PUBREC packet from client {}:{}", client_ip_.c_str(), client_port_);
-      PubRecPacket* pubrec = reinterpret_cast<PubRecPacket*>(packet);
-      ret = handle_pubrec(pubrec);
-      break;
-    }
-    case PacketType::PUBREL: {
-      LOG_DEBUG("Processing PUBREL packet from client {}:{}", client_ip_.c_str(), client_port_);
-      PubRelPacket* pubrel = reinterpret_cast<PubRelPacket*>(packet);
-      ret = handle_pubrel(pubrel);
-      break;
-    }
-    case PacketType::PUBCOMP: {
-      LOG_DEBUG("Processing PUBCOMP packet from client {}:{}", client_ip_.c_str(), client_port_);
-      PubCompPacket* pubcomp = reinterpret_cast<PubCompPacket*>(packet);
-      ret = handle_pubcomp(pubcomp);
-      break;
-    }
-    case PacketType::SUBSCRIBE: {
-      LOG_DEBUG("Processing SUBSCRIBE packet from client {}:{}", client_ip_.c_str(), client_port_);
-      SubscribePacket* subscribe = reinterpret_cast<SubscribePacket*>(packet);
-      ret = handle_subscribe(subscribe);
-      break;
-    }
-    case PacketType::SUBACK: {
-      LOG_DEBUG("Processing SUBACK packet from client {}:{}", client_ip_.c_str(), client_port_);
-      SubAckPacket* suback = reinterpret_cast<SubAckPacket*>(packet);
-      ret = handle_suback(suback);
-      break;
-    }
-    case PacketType::UNSUBSCRIBE: {
-      LOG_DEBUG("Processing UNSUBSCRIBE packet from client {}:{}", client_ip_.c_str(),
-                client_port_);
-      UnsubscribePacket* unsubscribe = reinterpret_cast<UnsubscribePacket*>(packet);
-      ret = handle_unsubscribe(unsubscribe);
-      break;
-    }
-    case PacketType::UNSUBACK: {
-      LOG_DEBUG("Processing UNSUBACK packet from client {}:{}", client_ip_.c_str(), client_port_);
-      UnsubAckPacket* unsuback = reinterpret_cast<UnsubAckPacket*>(packet);
-      ret = handle_unsuback(unsuback);
-      break;
-    }
-    case PacketType::PINGREQ: {
-      LOG_DEBUG("Processing PINGREQ packet from client {}:{}", client_ip_.c_str(), client_port_);
-      PingReqPacket* pingreq = reinterpret_cast<PingReqPacket*>(packet);
-      ret = handle_pingreq();
-      break;
-    }
-    case PacketType::PINGRESP: {
-      LOG_DEBUG("Processing PINGRESP packet from client {}:{}", client_ip_.c_str(), client_port_);
-      PingRespPacket* pingresp = reinterpret_cast<PingRespPacket*>(packet);
-      ret = handle_pingresp();
-      break;
-    }
-    case PacketType::DISCONNECT: {
-      LOG_DEBUG("Processing DISCONNECT packet from client {}:{}", client_ip_.c_str(), client_port_);
-      DisconnectPacket* disconnect = reinterpret_cast<DisconnectPacket*>(packet);
-      ret = handle_disconnect(disconnect);
-      break;
-    }
-    case PacketType::AUTH: {
-      LOG_DEBUG("Processing AUTH packet from client {}:{}", client_ip_.c_str(), client_port_);
-      AuthPacket* auth = reinterpret_cast<AuthPacket*>(packet);
-      ret = handle_auth(auth);
-      break;
-    }
-    default:
-      LOG_WARN("Unsupported packet type: 0x{:02x} from client {}:{}",
-               static_cast<uint8_t>(packet->type), client_ip_.c_str(), client_port_);
-      ret = MQ_ERR_PACKET_TYPE;
-      break;
-  }
-
-  if (ret != 0) {
-    LOG_ERROR("Failed to handle packet type: 0x{:02x} from client {}:{}, error: {}",
-              static_cast<uint8_t>(packet_type_), client_ip_.c_str(), client_port_, ret);
   } else {
-    LOG_DEBUG("Successfully handled packet type: 0x{:02x} from client {}:{}",
-              static_cast<uint8_t>(packet_type_), client_ip_.c_str(), client_port_);
-  }
+    const auto packet_now = ConnectionWatch::now();
+    watch_.observe_packet(packet_now);
 
-  // Reset state machine for next packet
-  state_ = ReadState::READ_HEADER;
-  bytes_needed_ = 1;
-  bytes_read_ = 0;
-  remaining_length_ = 0;
-  header_size_ = 0;
+    LOG_DEBUG("Successfully parsed packet type: 0x{:02x} from client {}:{}",
+              static_cast<uint8_t>(packet->type), client_ip_.c_str(), client_port_);
+
+    release_grown_read_buffer();
+
+    // The guard also runs when a handler throws std::bad_alloc on the connection budget.
+    ParsedPacketGuard guard(allocator_, packet);
+
+    // Handle packet based on type
+    switch (packet->type) {
+      case PacketType::CONNECT: {
+        LOG_DEBUG("Processing CONNECT packet from client {}:{}", client_ip_.c_str(), client_port_);
+        ConnectPacket* connect = reinterpret_cast<ConnectPacket*>(packet);
+        ret = handle_connect(connect);
+        break;
+      }
+      case PacketType::CONNACK: {
+        LOG_DEBUG("Processing CONNACK packet from client {}:{}", client_ip_.c_str(), client_port_);
+        ConnAckPacket* connack = reinterpret_cast<ConnAckPacket*>(packet);
+        ret = handle_connack(connack);
+        break;
+      }
+      case PacketType::PUBLISH: {
+        LOG_DEBUG("Processing PUBLISH packet from client {}:{}", client_ip_.c_str(), client_port_);
+        PublishPacket* publish = reinterpret_cast<PublishPacket*>(packet);
+        ret = handle_publish(publish);
+        break;
+      }
+      case PacketType::PUBACK: {
+        LOG_DEBUG("Processing PUBACK packet from client {}:{}", client_ip_.c_str(), client_port_);
+        PubAckPacket* puback = reinterpret_cast<PubAckPacket*>(packet);
+        ret = handle_puback(puback);
+        break;
+      }
+      case PacketType::PUBREC: {
+        LOG_DEBUG("Processing PUBREC packet from client {}:{}", client_ip_.c_str(), client_port_);
+        PubRecPacket* pubrec = reinterpret_cast<PubRecPacket*>(packet);
+        ret = handle_pubrec(pubrec);
+        break;
+      }
+      case PacketType::PUBREL: {
+        LOG_DEBUG("Processing PUBREL packet from client {}:{}", client_ip_.c_str(), client_port_);
+        PubRelPacket* pubrel = reinterpret_cast<PubRelPacket*>(packet);
+        ret = handle_pubrel(pubrel);
+        break;
+      }
+      case PacketType::PUBCOMP: {
+        LOG_DEBUG("Processing PUBCOMP packet from client {}:{}", client_ip_.c_str(), client_port_);
+        PubCompPacket* pubcomp = reinterpret_cast<PubCompPacket*>(packet);
+        ret = handle_pubcomp(pubcomp);
+        break;
+      }
+      case PacketType::SUBSCRIBE: {
+        LOG_DEBUG("Processing SUBSCRIBE packet from client {}:{}", client_ip_.c_str(),
+                  client_port_);
+        SubscribePacket* subscribe = reinterpret_cast<SubscribePacket*>(packet);
+        ret = handle_subscribe(subscribe);
+        break;
+      }
+      case PacketType::SUBACK: {
+        LOG_DEBUG("Processing SUBACK packet from client {}:{}", client_ip_.c_str(), client_port_);
+        SubAckPacket* suback = reinterpret_cast<SubAckPacket*>(packet);
+        ret = handle_suback(suback);
+        break;
+      }
+      case PacketType::UNSUBSCRIBE: {
+        LOG_DEBUG("Processing UNSUBSCRIBE packet from client {}:{}", client_ip_.c_str(),
+                  client_port_);
+        UnsubscribePacket* unsubscribe = reinterpret_cast<UnsubscribePacket*>(packet);
+        ret = handle_unsubscribe(unsubscribe);
+        break;
+      }
+      case PacketType::UNSUBACK: {
+        LOG_DEBUG("Processing UNSUBACK packet from client {}:{}", client_ip_.c_str(), client_port_);
+        UnsubAckPacket* unsuback = reinterpret_cast<UnsubAckPacket*>(packet);
+        ret = handle_unsuback(unsuback);
+        break;
+      }
+      case PacketType::PINGREQ: {
+        LOG_DEBUG("Processing PINGREQ packet from client {}:{}", client_ip_.c_str(), client_port_);
+        PingReqPacket* pingreq = reinterpret_cast<PingReqPacket*>(packet);
+        ret = handle_pingreq();
+        break;
+      }
+      case PacketType::PINGRESP: {
+        LOG_DEBUG("Processing PINGRESP packet from client {}:{}", client_ip_.c_str(), client_port_);
+        PingRespPacket* pingresp = reinterpret_cast<PingRespPacket*>(packet);
+        ret = handle_pingresp();
+        break;
+      }
+      case PacketType::DISCONNECT: {
+        LOG_DEBUG("Processing DISCONNECT packet from client {}:{}", client_ip_.c_str(),
+                  client_port_);
+        DisconnectPacket* disconnect = reinterpret_cast<DisconnectPacket*>(packet);
+        ret = handle_disconnect(disconnect);
+        break;
+      }
+      case PacketType::AUTH: {
+        LOG_DEBUG("Processing AUTH packet from client {}:{}", client_ip_.c_str(), client_port_);
+        AuthPacket* auth = reinterpret_cast<AuthPacket*>(packet);
+        ret = handle_auth(auth);
+        break;
+      }
+      default:
+        LOG_WARN("Unsupported packet type: 0x{:02x} from client {}:{}",
+                 static_cast<uint8_t>(packet->type), client_ip_.c_str(), client_port_);
+        ret = MQ_ERR_PACKET_TYPE;
+        break;
+    }
+
+    if (ret != 0) {
+      LOG_ERROR("Failed to handle packet type: 0x{:02x} from client {}:{}, error: {}",
+                static_cast<uint8_t>(packet_type_), client_ip_.c_str(), client_port_, ret);
+    } else {
+      LOG_DEBUG("Successfully handled packet type: 0x{:02x} from client {}:{}",
+                static_cast<uint8_t>(packet_type_), client_ip_.c_str(), client_port_);
+    }
+
+    state_ = ReadState::READ_HEADER;
+    bytes_needed_ = 1;
+    bytes_read_ = 0;
+    remaining_length_ = 0;
+    header_size_ = 0;
+  }
 
   return ret;
 }
