@@ -363,9 +363,13 @@ void* MQTTServer::client_routine(void* arg)
   // Handle client connection
   handle_client(ctx);
 
-  // Cleanup
+  // Cleanup. 排空最多 kGracefulDrainMs，这段时间连接计数仍占用。
   if (MQ_NOT_NULL(client)) {
-    client->close();
+    if (client->graceful_close_pending()) {
+      (void)client->drain_and_close(MQTTSocket::kGracefulDrainMs, MQTTSocket::kGracefulDrainBytes);
+    } else {
+      client->close();
+    }
     client->~MQTTSocket();  // Call destructor explicitly
     MQTTAllocator* root = MQ_MEM_MANAGER.get_root_allocator();
     root->deallocate(client, sizeof(MQTTSocket));

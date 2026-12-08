@@ -185,10 +185,13 @@ void MQTTProtocolHandler::request_session_takeover(const std::shared_ptr<Session
 
 int MQTTProtocolHandler::fail_protocol(ReasonCode reason, int err)
 {
+  int ret = MQ_SUCCESS;
   // MQTT-3.14.0-1: no DISCONNECT before a successful CONNACK, so a fault during CONNECT just closes.
   if (connected_ && version_negotiated_ && negotiated_protocol_version_ >= 5 && socket_ &&
       socket_->is_connected()) {
-    (void)send_disconnect(reason);
+    if (MQ_SUCC(send_disconnect(reason))) {
+      (void)socket_->shutdown_write();
+    }
   }
   if (session_manager_ && !protocol_fault_noted_) {
     session_manager_->note_malformed_disconnect();
@@ -196,7 +199,8 @@ int MQTTProtocolHandler::fail_protocol(ReasonCode reason, int err)
   }
   LOG_WARN("Closing client {}:{} for protocol fault 0x{:02x}", client_ip_.c_str(), client_port_,
            static_cast<uint8_t>(reason));
-  return err;
+  ret = err;
+  return ret;
 }
 
 int MQTTProtocolHandler::process_loop()
@@ -606,17 +610,24 @@ uint16_t MQTTProtocolHandler::get_next_packet_id()
 
 int MQTTProtocolHandler::close_for_flow(ReasonCode reason, int err)
 {
+  int ret = MQ_SUCCESS;
+  bool disconnect_sent = false;
   // 协议级别要在 CONNECT 解析成功之后才算谈妥。超大 CONNECT 只能直接关掉。
   if (version_negotiated_ && negotiated_protocol_version_ >= 5 && socket_ &&
       socket_->is_connected()) {
-    (void)send_disconnect(reason);
+    if (MQ_SUCC(send_disconnect(reason))) {
+      disconnect_sent = true;
+    }
   }
-  if (socket_) {
+  if (socket_ && disconnect_sent) {
+    (void)socket_->shutdown_write();
+  } else if (socket_) {
     socket_->close();
   }
   LOG_WARN("Closing client {}:{} for flow control 0x{:02x}", client_ip_.c_str(), client_port_,
            static_cast<uint8_t>(reason));
-  return err;
+  ret = err;
+  return ret;
 }
 
 int MQTTProtocolHandler::transmit_serialized(const uint8_t* data, size_t size)

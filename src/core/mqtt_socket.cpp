@@ -18,6 +18,9 @@
 
 #include "mqtt_runtime.h"
 
+const int MQTTSocket::kGracefulDrainMs = 500;
+const size_t MQTTSocket::kGracefulDrainBytes = 1024 * 1024;
+
 int MQTTSocket::listen(const char* ip, int port, bool reuse, int backlog)
 {
   int ret = MQ_SUCCESS;
@@ -456,6 +459,80 @@ bool MQTTSocket::is_websocket_upgrade_request(int timeout_ms)
   return ret;
 }
 
+int MQTTSocket::shutdown_write()
+{
+  int ret = MQ_SUCCESS;
+  if (fd_ < 0) {
+    ret = MQ_ERR_SOCKET;
+  } else {
+    if (::shutdown(fd_, SHUT_WR) != 0 && errno != ENOTCONN) {
+      ret = MQ_ERR_SOCKET;
+    }
+    // 写路径看 connected_。排空用 ::recv，不走 MQTTSocket::recv。
+    connected_ = false;
+    graceful_close_pending_ = true;
+  }
+  return ret;
+}
+
+int MQTTSocket::drain_and_close(int max_wait_ms, size_t max_bytes)
+{
+  int ret = MQ_SUCCESS;
+  if (fd_ < 0) {
+    ret = close();
+  } else {
+    char buf[4096];
+    size_t drained = 0;
+    const int bounded_ms = max_wait_ms > 0 ? max_wait_ms : 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(bounded_ms);
+    while (true) {
+      if (drained > max_bytes) {
+        break;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        break;
+      }
+      const ssize_t n = ::recv(fd_, buf, sizeof(buf), MSG_NOSIGNAL);
+      if (n > 0) {
+        drained += static_cast<size_t>(n);
+        continue;
+      }
+      if (n == 0) {
+        break;
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        const auto now = std::chrono::steady_clock::now();
+        int remaining = 0;
+        if (now < deadline) {
+          remaining = static_cast<int>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        }
+        if (remaining <= 0) {
+          break;
+        }
+        const int waited = mqtt::runtime::current_runtime().wait_readable(fd_, remaining);
+        if (waited <= 0) {
+          if (waited < 0) {
+            ret = MQ_ERR_SOCKET_RECV;
+          }
+          break;
+        }
+        continue;
+      }
+      ret = MQ_ERR_SOCKET_RECV;
+      break;
+    }
+    const int close_ret = close();
+    if (ret == MQ_SUCCESS) {
+      ret = close_ret;
+    }
+  }
+  return ret;
+}
+
 int MQTTSocket::close()
 {
   if (fd_ >= 0) {
@@ -467,6 +544,7 @@ int MQTTSocket::close()
     ::close(fd_);
     fd_ = -1;
     connected_ = false;
+    graceful_close_pending_ = false;
   }
   return MQ_SUCCESS;
 }

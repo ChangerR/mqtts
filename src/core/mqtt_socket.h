@@ -1,5 +1,6 @@
 #pragma once
 #include <sys/socket.h>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include "logger.h"
@@ -9,7 +10,10 @@
 class MQTTSocket
 {
  public:
-  MQTTSocket(int fd = -1) : fd_(fd), connected_(fd >= 0), peer_port_(0) {}
+  MQTTSocket(int fd = -1)
+      : fd_(fd), connected_(fd >= 0), graceful_close_pending_(false), peer_port_(0)
+  {
+  }
   virtual ~MQTTSocket() { close(); }
 
   // Socket operations
@@ -32,6 +36,14 @@ class MQTTSocket
   int recv(mqtt::MQTTBuffer& buffer, int& len);
   bool is_websocket_upgrade_request(int timeout_ms = 1000);
   int close();
+  // 只关写方向并留下未读数据。立刻 close() 时，接收队列非空会让内核发 RST，
+  // 对端因此读不到刚写出的 DISCONNECT。connected_ 置 false，发送路径不再写。
+  int shutdown_write();
+  bool graceful_close_pending() const { return graceful_close_pending_; }
+  int drain_and_close(int max_wait_ms, size_t max_bytes);
+
+  static const int kGracefulDrainMs;
+  static const size_t kGracefulDrainBytes;
 
   // Socket configuration
   int set_nonblocking(bool nonblocking = true);
@@ -53,6 +65,8 @@ class MQTTSocket
  private:
   int fd_;
   bool connected_;
+  // 仅属主线程访问。
+  bool graceful_close_pending_;
   std::string peer_addr_;
   int peer_port_;
 
