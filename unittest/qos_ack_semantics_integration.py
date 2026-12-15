@@ -64,6 +64,25 @@ def expect_v3_puback(client, packet_id):
                              % (header, body.hex(), packet_id))
 
 
+def expect_qos1_quota(publisher, topic, version, packet_id):
+    # 灌满后订阅线程仍会把 pending 队列往发送槽里搬。探测碰到空位时先继续灌，
+    # 直到这次 PUBACK 确实是配额拒绝。
+    for _ in range(8):
+        publish_qos(publisher, topic, b'q', version, 1, packet_id)
+        header, body = publisher.read(2)
+        if (header == 0x40 and len(body) >= 3 and body[2] == 0x97 and
+                int.from_bytes(body[:2], 'big') == packet_id):
+            return
+        if (header == 0x40 and len(body) >= 3 and body[2] == 0x00 and
+                int.from_bytes(body[:2], 'big') == packet_id):
+            flood(publisher, topic, version, FLOOD)
+            packet_id += 1
+            continue
+        raise AssertionError('PUBACK 0x%02x %s, want id %d reason 0x97'
+                             % (header, body.hex(), packet_id))
+    raise AssertionError('QoS 1 stayed accepted; thread queue did not stay full')
+
+
 def ping(client, timeout=2):
     client.send(packet(0xC0, b''))
     header, body = client.read(timeout)
@@ -84,8 +103,7 @@ def all_targets_rejected_v5_qos1(binary):
         subscriber = None
         try:
             subscriber = fill_subscriber(broker, 'pr3-full-sub', publisher, 'pr3/full', 5)
-            publish_qos(publisher, 'pr3/full', b'q', 5, 1, 1)
-            expect_puback(publisher, 0x97)
+            expect_qos1_quota(publisher, 'pr3/full', 5, 1)
             broker.wait_counter('publish_quota_nacks', 1, timeout=8)
         finally:
             publisher.close()
@@ -194,8 +212,7 @@ def ws_all_targets_rejected_v5(binary):
         subscriber = None
         try:
             subscriber = fill_subscriber(broker, 'pr3-ws-sub', publisher, 'pr3/ws', 5)
-            publish_qos(publisher, 'pr3/ws', b'q', 5, 1, 1)
-            expect_puback(publisher, 0x97)
+            expect_qos1_quota(publisher, 'pr3/ws', 5, 1)
             broker.wait_counter('publish_quota_nacks', 1, timeout=8)
         finally:
             publisher.close()
