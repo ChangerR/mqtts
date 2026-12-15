@@ -5,7 +5,8 @@ import os
 import time
 
 from protocol_baseline_integration import (
-    Broker, Client, connect, connect_packet, publish_meta, publish_qos, puback, subscribe)
+    Broker, Client, connect, connect_packet, flow_properties, publish_meta, publish_qos, puback,
+    subscribe)
 
 
 TOPIC = 'pr8/lat'
@@ -127,6 +128,39 @@ def idle_cpu(binary):
         broker.close()
 
 
+def worker_full_inbox_does_not_spin(binary):
+    # 1 个 v5 QoS1 订阅者 Receive Maximum=1 且不回 PUBACK。1500 条把单个 worker 的
+    # 1000 槽填满，其余留在收件箱。静置 3 秒时不能因为兜底唤醒空转到单核 100%。
+    broker = Broker(binary, 1, 60, 10)
+    sub = None
+    pub = None
+    try:
+        sub = Client(broker.port)
+        connect(sub, 'pr8-full-sub', 5, 60, flow_properties(receive_maximum=1))
+        subscribe(sub, TOPIC, 5, qos=1)
+        pub = Client(broker.port)
+        connect(pub, 'pr8-full-pub', 5, 60)
+        for index in range(1500):
+            packet_id = index + 1
+            publish_qos(pub, TOPIC, PAYLOAD, 5, 1, packet_id)
+            header, body = pub.read(2)
+            if header != 0x40 or int.from_bytes(body[:2], 'big') != packet_id:
+                raise AssertionError('PUBACK %s %s' % (header, body.hex()))
+        time.sleep(0.3)
+        before = proc_cpu_seconds(broker.proc.pid)
+        time.sleep(3)
+        percent = (proc_cpu_seconds(broker.proc.pid) - before) / 3.0 * 100.0
+        print('worker_full_cpu %.3f%%' % percent, flush=True)
+        if not percent < 50.0:
+            raise AssertionError('worker full cpu %.3f%%' % percent)
+    finally:
+        if pub:
+            pub.close()
+        if sub:
+            sub.close()
+        broker.close()
+
+
 def cross_thread_takeover_latency(binary):
     broker = Broker(binary, 2, 30, 10)
     done = 0
@@ -174,6 +208,7 @@ def main():
     qos0_round_trip(args.broker, 2)
     qos1_round_trip(args.broker)
     idle_cpu(args.broker)
+    worker_full_inbox_does_not_spin(args.broker)
     cross_thread_takeover_latency(args.broker)
     print('PASS latency floor', flush=True)
 

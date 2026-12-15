@@ -645,8 +645,16 @@ void ThreadLocalSessionManager::wake_dispatcher()
 {
   if (thread_id_ == std::this_thread::get_id()) {
     dispatch_cond_.signal();
+  } else {
+    (void)dispatch_notifier_.notify();
   }
-  (void)dispatch_notifier_.notify();
+}
+
+void ThreadLocalSessionManager::wake_dispatcher_from_eventloop()
+{
+  if (!dispatch_blocked_) {
+    (void)dispatch_notifier_.notify();
+  }
 }
 
 void ThreadLocalSessionManager::on_worker_capacity_freed()

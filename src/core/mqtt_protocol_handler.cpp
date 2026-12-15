@@ -44,15 +44,6 @@ void yield_inbound_read(MQTTSocket* socket)
     (void)mqtt::runtime::current_runtime().wait(socket->get_fd(), POLLIN | POLLOUT, 1);
   }
 }
-
-// 超大包的固定头一旦解出就会拒绝，但一次 recv 可能已经把 body 带进用户缓冲。
-// 这些字节离开了内核，drain_and_close 的 recv 看不到，排空计数要把它加回去。
-void account_prefetched_body(MQTTSocket* socket, size_t buffered, size_t header_size)
-{
-  if (socket != NULL && buffered > header_size) {
-    socket->account_buffered_unread(buffered - header_size);
-  }
-}
 }  // namespace
 
 int frame_packet(const uint8_t* data, size_t len, size_t limit, size_t& packet_size,
@@ -297,7 +288,6 @@ int MQTTProtocolHandler::process_loop()
         yield_inbound_read(socket_);
       }
       if (ret == MQ_ERR_PACKET_TOO_LARGE) {
-        account_prefetched_body(socket_, read_end_ - read_begin_, framed_header);
         LOG_ERROR("Packet too large from client {}:{} (size: {}, max: {})", client_ip_.c_str(),
                   client_port_, framed_header + static_cast<size_t>(framed_remaining),
                   static_cast<size_t>(inbound_packet_limit()));
@@ -334,7 +324,6 @@ int MQTTProtocolHandler::process_loop()
             }
           }
         } else if (ret == MQ_ERR_PACKET_TOO_LARGE) {
-          account_prefetched_body(socket_, read_end_ - read_begin_, framed_header);
           ret = close_for_flow(ReasonCode::PacketTooLarge, ret);
         } else if (ret == MQ_ERR_PACKET_INVALID) {
           ret = fail_protocol(ReasonCode::MalformedPacket, ret);

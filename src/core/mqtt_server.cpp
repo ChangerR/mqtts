@@ -554,9 +554,10 @@ int MQTTServer::eventloop_callback(void* arg)
   if (local_manager) {
     if (server->running_) {
       if (local_manager->dispatcher_running()) {
-        // 兜底。入队已经 notify 过时 armed_ 仍为 true，这里不会再写 eventfd。
-        if (local_manager->has_inbox_work()) {
-          local_manager->wake_dispatcher();
+        // 兜底写 eventfd。同线程入队只 signal 条件变量，pfn 里再 signal 要等下一次 epoll。
+        // worker 满时 dispatch_blocked_ 为真，再写会和桥接协程读空 armed_ 空转。
+        if (local_manager->has_inbox_work() && !local_manager->dispatch_blocked()) {
+          local_manager->wake_dispatcher_from_eventloop();
         }
       } else {
         int processed = local_manager->process_pending_messages_nowait(kEventLoopPendingDrainBatch);

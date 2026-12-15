@@ -159,10 +159,15 @@ class ThreadLocalSessionManager
   {
     return dispatcher_running_.load(std::memory_order_acquire);
   }
-  // 任意线程。调用方先在 queue_mutex_ 内入队，解锁后再调用。
-  // 属主线程把分发协程挂上当前 active 列表，不在这里取队列。调用方让出后、
-  // 下一次 epoll 之前，分发协程先 signal worker，关连接前已入队的 PUBLISH 能先写出去。
+  // 任意线程。调用方先在 queue_mutex_ 内入队，解锁后再调用。不在这里取队列。
+  // 属主线程只 signal 条件变量，把分发协程挂上当前 active 列表，不写 eventfd。
+  // 其他线程写 eventfd，由桥接协程转成同线程 signal。
   void wake_dispatcher();
+  // 仅属主线程。上一轮 worker 满、收件箱仍有消息时为 true。
+  bool dispatch_blocked() const { return dispatch_blocked_; }
+  // 仅事件循环回调。pfn 在 active 列表之后，写 eventfd 才能让下一次 epoll 返回。
+  // worker 满时不写，避免和桥接协程读空 armed_ 组成 0 ms 空转。
+  void wake_dispatcher_from_eventloop();
   // 仅属主线程。worker 减少 pending_count 之后调用。
   void on_worker_capacity_freed();
   bool has_inbox_work() const { return inbox_count_.load(std::memory_order_acquire) != 0; }
