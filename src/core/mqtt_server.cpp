@@ -750,6 +750,11 @@ void MQTTServer::handle_client(ClientContext* ctx)
       }
     }
 
+    // 读缓冲里的未解析字节已经离开套接字。排空只 recv 得到后面的字节，两边都要计入。
+    if (MQ_NOT_NULL(ctx->client) && ctx->client->graceful_close_pending()) {
+      ctx->client->account_buffered_unread(handler->unread_buffered_bytes());
+    }
+
     // Cleanup
     handler->~MQTTProtocolHandler();
     ctx->allocator->deallocate(handler, sizeof(MQTTProtocolHandler));

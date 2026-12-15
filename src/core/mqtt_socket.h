@@ -12,7 +12,11 @@ class MQTTSocket
 {
  public:
   MQTTSocket(int fd = -1)
-      : fd_(fd), connected_(fd >= 0), graceful_close_pending_(false), peer_port_(0)
+      : fd_(fd),
+        connected_(fd >= 0),
+        graceful_close_pending_(false),
+        buffered_unread_(0),
+        peer_port_(0)
   {
   }
   // 析构必须释放 fd。优雅关闭若还没排空，这里清掉标志后按普通关闭处理，避免泄漏。
@@ -52,6 +56,8 @@ class MQTTSocket
   // 对端因此读不到刚写出的 DISCONNECT。connected_ 置 false，发送路径不再写。
   int shutdown_write();
   bool graceful_close_pending() const { return graceful_close_pending_; }
+  // 协议读缓冲里已经离开套接字、尚未解析的字节。排空时和之后才 recv 到的字节加在一起。
+  void account_buffered_unread(size_t bytes) { buffered_unread_ += bytes; }
   int drain_and_close(int max_wait_ms, size_t max_bytes);
 
   static const int kGracefulDrainMs;
@@ -79,6 +85,7 @@ class MQTTSocket
   bool connected_;
   // 仅属主线程访问。
   bool graceful_close_pending_;
+  size_t buffered_unread_;
   std::string peer_addr_;
   int peer_port_;
 

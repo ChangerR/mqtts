@@ -511,7 +511,10 @@ int MQTTSocket::drain_and_close(int max_wait_ms, size_t max_bytes)
     ret = close();
   } else {
     char buf[4096];
-    size_t drained = 0;
+    // 判定包过大时，读缓冲里已经取走的未解析字节不在套接字上。它们一样会被丢掉，
+    // 和之后才到达、从套接字排空的字节加在一起。只算第一次读到的数据过不了整包阈值。
+    size_t drained = buffered_unread_;
+    buffered_unread_ = 0;
     const int bounded_ms = max_wait_ms > 0 ? max_wait_ms : 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(bounded_ms);
     while (true) {

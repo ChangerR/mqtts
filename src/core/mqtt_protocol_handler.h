@@ -66,6 +66,8 @@ class MQTTProtocolHandler
 
   // Main processing loop
   int process();
+  // 尚未解析、已经从套接字读进 buffer_ 的字节。超大包在这里停下，排空日志要把它们算进去。
+  size_t unread_buffered_bytes() const;
 
   // Session manager integration
   void set_session_manager(GlobalSessionManager* session_manager)
