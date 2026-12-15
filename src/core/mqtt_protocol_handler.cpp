@@ -1315,11 +1315,7 @@ ReasonCode MQTTProtocolHandler::decide_publish_ack(int forward_ret, const Fanout
     } else {
       close_connection = true;
     }
-  } else if (qos == 0) {
-    if (!v5 && all_quota_rejected && quota_disconnect) {
-      close_connection = true;
-    }
-  } else if (all_quota_rejected) {
+  } else if (qos != 0 && all_quota_rejected) {
     if (v5) {
       reason = ReasonCode::QuotaExceeded;
       if (session_manager_) {

@@ -3080,6 +3080,15 @@ int GlobalSessionManager::forward_publish_via_router(const MQTTString& topic,
   return ret;
 }
 
+void account_remote_delivery(int& delivered_count, int remote_delivered_count, FanoutResult& fanout)
+{
+  if (delivered_count >= 0 && remote_delivered_count > 0) {
+    delivered_count += remote_delivered_count;
+    fanout.remote_forwarded = true;
+    fanout.accepted += static_cast<uint32_t>(remote_delivered_count);
+  }
+}
+
 int GlobalSessionManager::forward_publish_cluster(const MQTTString& topic,
                                                   const PublishPacket& packet,
                                                   const MQTTString& sender_client_id,
@@ -3155,10 +3164,7 @@ int GlobalSessionManager::forward_publish_cluster(const MQTTString& topic,
                                                     has_message_expiry,
                                                     expiry_deadline_unix_ms);
           if (MQ_SUCCESS == ret) {
-            delivered_count += remote_delivered_count;
-            fanout.remote_forwarded = true;
-            fanout.accepted +=
-                remote_delivered_count > 0 ? static_cast<uint32_t>(remote_delivered_count) : 1;
+            account_remote_delivery(delivered_count, remote_delivered_count, fanout);
           }
         }
       }

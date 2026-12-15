@@ -257,6 +257,11 @@ struct FanoutResult
   bool remote_forwarded = false;  // 已交给集群远端
 };
 
+// 远端投递只在本地计数非负、且远端确实投出时累加。
+// 负错误码不能和投递数相加；远端 0 投递不计入 accepted。
+void account_remote_delivery(int& delivered_count, int remote_delivered_count,
+                             FanoutResult& fanout);
+
 /**
  * @brief 全局会话管理器，管理所有线程的ThreadLocalSessionManager
  * 优化设计：程序启动时确定线程数，运行时无锁冲突

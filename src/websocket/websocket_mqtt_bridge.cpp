@@ -1054,7 +1054,7 @@ int WebSocketMQTTBridge::publish_message(const std::string& client_id, const std
     } else if (all_quota_rejected && v5 && qos >= 1) {
       session_manager_->note_publish_quota_nack();
       ret = MQ_ERR_PUBLISH_QUOTA;
-    } else if (all_quota_rejected && !v5 && quota_disconnect) {
+    } else if (all_quota_rejected && !v5 && quota_disconnect && qos >= 1) {
       ret = MQ_ERR_PUBLISH_QUOTA;
     } else if (all_quota_rejected && !v5 && qos >= 1) {
       session_manager_->note_publish_quota_acked_v3();

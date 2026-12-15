@@ -64,9 +64,9 @@ def expect_v3_puback(client, packet_id):
                              % (header, body.hex(), packet_id))
 
 
-def ping(client):
+def ping(client, timeout=2):
     client.send(packet(0xC0, b''))
-    header, body = client.read(2)
+    header, body = client.read(timeout)
     if header != 0xD0 or body:
         raise AssertionError('PINGRESP 0x%02x %s' % (header, body.hex()))
 
@@ -142,7 +142,28 @@ def all_targets_rejected_v311_disconnect(binary):
         subscriber = None
         try:
             subscriber = fill_subscriber(broker, 'pr3-v3disc-sub', publisher, 'pr3/v3disc', 4)
+            # QoS 0 灌满后连接必须还在。断连只发生在随后的 QoS 1。
+            ping(publisher, 5)
             publish_qos(publisher, 'pr3/v3disc', b'q', 4, 1, 9)
+            publisher.expect_closed(2)
+        finally:
+            publisher.close()
+            if subscriber is not None:
+                subscriber.close()
+    finally:
+        broker.close()
+
+
+def ws_all_targets_rejected_v311_disconnect(binary):
+    broker = Broker(binary, 2, 60, 10, monitor=True,
+                    mqtt_overrides={'v3_quota_exceeded_action': 'disconnect'})
+    try:
+        publisher = Publisher(broker.port, 'pr3-v3ws-pub', websocket=True)
+        subscriber = None
+        try:
+            subscriber = fill_subscriber(broker, 'pr3-v3ws-sub', publisher, 'pr3/v3ws', 4)
+            ping(publisher, 5)
+            publish_qos(publisher, 'pr3/v3ws', b'q', 4, 1, 9)
             publisher.expect_closed(2)
         finally:
             publisher.close()
@@ -193,6 +214,8 @@ def run(binary):
     print('PASS all targets rejected v3.1.1 ack', flush=True)
     all_targets_rejected_v311_disconnect(binary)
     print('PASS all targets rejected v3.1.1 disconnect', flush=True)
+    ws_all_targets_rejected_v311_disconnect(binary)
+    print('PASS websocket v3.1.1 qos0 stays and qos1 disconnects', flush=True)
     no_subscribers_success(binary)
     print('PASS no subscribers success', flush=True)
     ws_all_targets_rejected_v5(binary)
