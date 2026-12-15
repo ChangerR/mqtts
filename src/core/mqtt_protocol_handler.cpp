@@ -259,9 +259,15 @@ int MQTTProtocolHandler::process_loop()
     }
     // 旧 read_packet 每个包都先看套接字。同一段数据里 DISCONNECT 后面的包不能再解析。
     if (!socket_ || !socket_->is_connected()) {
-      LOG_WARN("Client {}:{} disconnected", client_ip_.c_str(), client_port_);
-      LOG_ERROR("Failed to read packet from client {}:{}, error: {}", client_ip_.c_str(),
-                client_port_, mqtt_error_string(MQ_ERR_SOCKET));
+      if (disconnect_received_) {
+        LOG_DEBUG("Client {}:{} disconnected", client_ip_.c_str(), client_port_);
+        LOG_DEBUG("Failed to read packet from client {}:{}, error: {}", client_ip_.c_str(),
+                  client_port_, mqtt_error_string(MQ_ERR_SOCKET));
+      } else {
+        LOG_INFO("Client {}:{} disconnected", client_ip_.c_str(), client_port_);
+        LOG_INFO("Failed to read packet from client {}:{}, error: {}", client_ip_.c_str(),
+                 client_port_, mqtt_error_string(MQ_ERR_SOCKET));
+      }
       ret = MQ_ERR_SOCKET;
       break;
     }
