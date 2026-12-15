@@ -480,6 +480,13 @@ int MQTTSocket::shutdown_write()
   return ret;
 }
 
+void MQTTSocket::account_buffered_unread(size_t bytes)
+{
+  if (bytes > 0 && buffered_unread_ <= std::numeric_limits<size_t>::max() - bytes) {
+    buffered_unread_ += bytes;
+  }
+}
+
 int MQTTSocket::drain_and_close(int max_wait_ms, size_t max_bytes)
 {
   int ret = MQ_SUCCESS;
@@ -530,6 +537,10 @@ int MQTTSocket::drain_and_close(int max_wait_ms, size_t max_bytes)
       }
       ret = MQ_ERR_SOCKET_RECV;
       break;
+    }
+    // 用户缓冲里提前取出的 body 已经不在内核队列，但同样是这次连接上未消费的字节。
+    if (buffered_unread_ > 0 && drained <= std::numeric_limits<size_t>::max() - buffered_unread_) {
+      drained += buffered_unread_;
     }
     // 会话清理已经返回。能读到字节，说明 fd 没在 cleanup 里被关掉。
     if (drained > 0) {

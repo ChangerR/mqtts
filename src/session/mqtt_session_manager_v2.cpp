@@ -643,6 +643,9 @@ void ThreadLocalSessionManager::note_inbox_removed(size_t count)
 
 void ThreadLocalSessionManager::wake_dispatcher()
 {
+  if (thread_id_ == std::this_thread::get_id()) {
+    dispatch_cond_.signal();
+  }
   (void)dispatch_notifier_.notify();
 }
 
@@ -656,8 +659,8 @@ void ThreadLocalSessionManager::on_worker_capacity_freed()
 
 void ThreadLocalSessionManager::start_dispatcher()
 {
-  int ret = MQ_SUCCESS;
-  if (MQ_FAIL(dispatch_notifier_.init())) {
+  int ret = dispatch_notifier_.init();
+  if (MQ_FAIL(ret)) {
     LOG_ERROR("Failed to init dispatch notifier: {}", ret);
   } else {
     dispatcher_task_ = runtime::current_runtime().spawn(dispatcher_entry, this, 128 * 1024);
@@ -665,7 +668,21 @@ void ThreadLocalSessionManager::start_dispatcher()
       LOG_ERROR("Failed to spawn dispatch coroutine");
       dispatch_notifier_.destroy();
     } else {
-      dispatcher_running_.store(true, std::memory_order_release);
+      dispatch_bridge_task_ =
+          runtime::current_runtime().spawn(dispatch_bridge_entry, this, 128 * 1024);
+      if (!dispatch_bridge_task_.is_valid()) {
+        LOG_ERROR("Failed to spawn dispatch bridge coroutine");
+        dispatcher_stop_.store(true, std::memory_order_release);
+        dispatch_cond_.signal();
+        if (dispatcher_task_.join(1000) != 0) {
+          LOG_WARN("Dispatch coroutine did not stop before timeout; detaching task");
+        }
+        dispatcher_task_.release();
+        dispatcher_stop_.store(false, std::memory_order_release);
+        dispatch_notifier_.destroy();
+      } else {
+        dispatcher_running_.store(true, std::memory_order_release);
+      }
     }
   }
 }
@@ -673,16 +690,22 @@ void ThreadLocalSessionManager::start_dispatcher()
 void ThreadLocalSessionManager::stop_dispatcher()
 {
   dispatcher_stop_.store(true, std::memory_order_release);
-  wake_dispatcher();
+  dispatch_cond_.signal();
+  (void)dispatch_notifier_.notify();
   const bool on_owner_thread = (thread_id_ == std::this_thread::get_id());
   if (!on_owner_thread) {
     dispatcher_task_.release();
+    dispatch_bridge_task_.release();
     LOG_WARN("Dispatch coroutine stopped from a foreign thread; task was detached");
   } else {
     if (dispatcher_task_.is_valid() && dispatcher_task_.join(1000) != 0) {
       LOG_WARN("Dispatch coroutine did not stop before timeout; detaching task");
     }
     dispatcher_task_.release();
+    if (dispatch_bridge_task_.is_valid() && dispatch_bridge_task_.join(1000) != 0) {
+      LOG_WARN("Dispatch bridge coroutine did not stop before timeout; detaching task");
+    }
+    dispatch_bridge_task_.release();
   }
   dispatch_notifier_.destroy();
 }
@@ -696,21 +719,48 @@ void* ThreadLocalSessionManager::dispatcher_entry(void* arg)
   return NULL;
 }
 
+void* ThreadLocalSessionManager::dispatch_bridge_entry(void* arg)
+{
+  ThreadLocalSessionManager* self = static_cast<ThreadLocalSessionManager*>(arg);
+  if (self != NULL) {
+    self->dispatch_bridge_main();
+  }
+  return NULL;
+}
+
+void ThreadLocalSessionManager::dispatch_bridge_main()
+{
+  // eventfd 只能有一个等待者。桥接协程把它转成同线程条件变量信号。
+  while (!dispatcher_stop_.load(std::memory_order_acquire)) {
+    (void)dispatch_notifier_.wait(-1);
+    if (dispatcher_stop_.load(std::memory_order_acquire)) {
+      break;
+    }
+    dispatch_cond_.signal();
+  }
+}
+
 void ThreadLocalSessionManager::dispatcher_main()
 {
   while (!dispatcher_stop_.load(std::memory_order_acquire)) {
-    (void)dispatch_notifier_.wait(kDispatcherIdleWaitMs);
+    if (!has_inbox_work()) {
+      (void)dispatch_cond_.wait(kDispatcherIdleWaitMs);
+    }
     if (dispatcher_stop_.load(std::memory_order_acquire)) {
       break;
     }
     (void)process_control_messages();
     const int dispatched = process_pending_messages_nowait(kDispatchBatch);
-    if (has_inbox_work()) {
-      if (dispatched > 0) {
-        wake_dispatcher();
-      } else {
-        dispatch_blocked_ = true;
-      }
+    const bool inbox_left = has_inbox_work();
+    if (!inbox_left) {
+      dispatch_blocked_ = false;
+    } else if (dispatched > 0) {
+      dispatch_blocked_ = false;
+      // 积压时让出一次，worker 先于下一次 epoll 运行。空等 1ms 只出现在队列超过一批时。
+      (void)runtime::current_runtime().wait(-1, 0, 1);
+    } else {
+      dispatch_blocked_ = true;
+      (void)dispatch_cond_.wait(kDispatcherIdleWaitMs);
     }
   }
 }

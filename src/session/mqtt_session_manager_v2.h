@@ -160,6 +160,8 @@ class ThreadLocalSessionManager
     return dispatcher_running_.load(std::memory_order_acquire);
   }
   // 任意线程。调用方先在 queue_mutex_ 内入队，解锁后再调用。
+  // 属主线程把分发协程挂上当前 active 列表，不在这里取队列。调用方让出后、
+  // 下一次 epoll 之前，分发协程先 signal worker，关连接前已入队的 PUBLISH 能先写出去。
   void wake_dispatcher();
   // 仅属主线程。worker 减少 pending_count 之后调用。
   void on_worker_capacity_freed();
@@ -255,7 +257,10 @@ class ThreadLocalSessionManager
 
   // 分发协程只在属主线程等待。notify 可从任意线程调用。
   runtime::EventNotifier dispatch_notifier_;
+  // 分发协程等在这上面，同线程 signal 会把它挂进 active 列表。eventfd 只给桥接协程。
+  runtime::CoroutineCondition dispatch_cond_;
   runtime::TaskHandle dispatcher_task_;
+  runtime::TaskHandle dispatch_bridge_task_;
   // 跨线程共享。start_dispatcher 以 release 置位，事件循环以 acquire 读取。
   std::atomic<bool> dispatcher_running_;
   // 跨线程共享。析构以 release 置位，分发协程以 acquire 读取。
@@ -270,7 +275,9 @@ class ThreadLocalSessionManager
   int safe_remove_session(const std::string& client_id, SessionInfo* info);
   int internal_process_messages(int max_process_count);
   static void* dispatcher_entry(void* arg);
+  static void* dispatch_bridge_entry(void* arg);
   void dispatcher_main();
+  void dispatch_bridge_main();
   void start_dispatcher();
   void stop_dispatcher();
   // 调用方持有 queue_mutex_。
