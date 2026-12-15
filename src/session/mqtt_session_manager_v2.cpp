@@ -226,37 +226,38 @@ ThreadLocalSessionManager::ThreadLocalSessionManager(std::thread::id thread_id, 
 
 int ThreadLocalSessionManager::init()
 {
+  int ret = MQ_SUCCESS;
   if (initialized_) {
-    return MQ_SUCCESS;  // 已经初始化过了
-  }
-
-  // Initialize allocator if not provided
-  if (!allocator_) {
+    ret = MQ_SUCCESS;
+  } else if (!allocator_) {
     std::string child_name = "session_manager_" + std::to_string(std::hash<std::thread::id>{}(thread_id_));
     allocator_ = MQTTMemoryManager::get_instance().get_root_allocator()->create_child(
         child_name, MQTTMemoryTag::MEM_TAG_SESSION_MANAGER, 0);
     if (!allocator_) {
       LOG_ERROR("Failed to create allocator for ThreadLocalSessionManager");
-      return MQ_ERR_SESSION_MANAGER_NOT_READY;
+      ret = MQ_ERR_SESSION_MANAGER_NOT_READY;
     }
   }
 
-  LOG_INFO("ThreadLocalSessionManager initialized for thread: {} with allocator: {}",
-           std::hash<std::thread::id>{}(thread_id_), allocator_->get_id());
+  if (MQ_SUCC(ret) && !initialized_) {
+    LOG_INFO("ThreadLocalSessionManager initialized for thread: {} with allocator: {}",
+             std::hash<std::thread::id>{}(thread_id_), allocator_->get_id());
 
-  // Initialize worker pool
-  try {
-    worker_pool_.reset(new SendWorkerPool(4, 1000));
-    worker_pool_->set_session_manager(this);
-    worker_pool_->start();
-    LOG_DEBUG("SendWorkerPool initialized for thread: {}", std::hash<std::thread::id>{}(thread_id_));
-  } catch (const std::exception& e) {
-    LOG_ERROR("Failed to initialize SendWorkerPool: {}", e.what());
-    return MQ_ERR_SESSION_MANAGER_NOT_READY;
+    try {
+      worker_pool_.reset(new SendWorkerPool(4, 1000));
+      worker_pool_->set_session_manager(this);
+      worker_pool_->start();
+      LOG_DEBUG("SendWorkerPool initialized for thread: {}",
+                std::hash<std::thread::id>{}(thread_id_));
+    } catch (const std::exception& e) {
+      LOG_ERROR("Failed to initialize SendWorkerPool: {}", e.what());
+      ret = MQ_ERR_SESSION_MANAGER_NOT_READY;
+    }
+    if (MQ_SUCC(ret)) {
+      initialized_ = true;
+    }
   }
-
-  initialized_ = true;
-  return MQ_SUCCESS;
+  return ret;
 }
 
 ThreadLocalSessionManager::~ThreadLocalSessionManager()
@@ -408,34 +409,27 @@ SafeHandlerRef ThreadLocalSessionManager::get_safe_handler(const MQTTString& cli
 
 int ThreadLocalSessionManager::enqueue_message(const PendingMessage& message)
 {
+  int ret = MQ_SUCCESS;
   if (!initialized_) {
     LOG_ERROR("ThreadLocalSessionManager not initialized");
-    return MQ_ERR_SESSION_MANAGER_NOT_READY;
-  }
-  
-  int ret = MQ_SUCCESS;
-
-  if (from_mqtt_string(message.get_target_client_id()).empty()) {
+    ret = MQ_ERR_SESSION_MANAGER_NOT_READY;
+  } else if (from_mqtt_string(message.get_target_client_id()).empty()) {
     LOG_ERROR("Target client ID cannot be empty");
     ret = MQ_ERR_PARAM_V2;
+  } else if (get_pending_message_count() >= 10000) {
+    log_queue_full("cannot enqueue more messages");
+    ret = MQ_ERR_QUEUE_FULL;
   } else {
-    // Pre-check queue capacity to avoid potential allocation failures
-    if (get_pending_message_count() >= 10000) {  // Reasonable queue limit
-      log_queue_full("cannot enqueue more messages");
-      ret = MQ_ERR_QUEUE_FULL;
-    } else {
-      {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        pending_messages_.push_back(message);
-        has_new_messages_.store(true);
-      }
-
-      // 通知等待的协程有新消息到达
-      new_message_cond_.signal();
-
-      LOG_DEBUG("Message enqueued for client: {} (queue size: {})",
-                from_mqtt_string(message.get_target_client_id()), get_pending_message_count());
+    {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      pending_messages_.push_back(message);
+      has_new_messages_.store(true);
     }
+
+    new_message_cond_.signal();
+
+    LOG_DEBUG("Message enqueued for client: {} (queue size: {})",
+              from_mqtt_string(message.get_target_client_id()), get_pending_message_count());
   }
 
   return ret;
