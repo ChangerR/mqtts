@@ -2419,13 +2419,13 @@ void MQTTProtocolHandler::dispose_will()
 void MQTTProtocolHandler::cleanup_session_registration(const char* context)
 {
   durable_running_ = false;
-  // The pump may be waiting for a slow reader. Wake it before joining.
-  // A pending graceful close still owns the fd: shutdown unblocks that wait
-  // without dropping the unread bytes client_routine will drain.
+  // The pump only writes. SHUT_WR wakes a blocked send. SHUT_RD marks the
+  // socket read-shutdown, so the next recv returns 0 after the bytes already
+  // queued and drain_and_close closes before later segments or the peer FIN.
   if (socket_ && socket_->graceful_close_pending()) {
     const int fd = socket_->get_fd();
     if (fd >= 0) {
-      ::shutdown(fd, SHUT_RDWR);
+      ::shutdown(fd, SHUT_WR);
     }
   } else if (socket_) {
     socket_->close();

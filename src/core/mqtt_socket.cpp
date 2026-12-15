@@ -487,7 +487,7 @@ int MQTTSocket::drain_and_close(int max_wait_ms, size_t max_bytes)
     const int bounded_ms = max_wait_ms > 0 ? max_wait_ms : 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(bounded_ms);
     while (true) {
-      if (drained > max_bytes) {
+      if (drained >= max_bytes) {
         break;
       }
       if (std::chrono::steady_clock::now() >= deadline) {

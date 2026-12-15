@@ -463,6 +463,50 @@ def drain_after_cleanup_still_reads_reason(binary):
         broker.close()
 
 
+def drain_waits_for_later_bytes(binary):
+    """后一段隔了超过 20ms 才到。排空必须等到这段数据或对端 FIN，不能把已缓冲字节读完当成 EOF。"""
+    broker = Broker(binary, 1, 30, 10, max_packet_size=1024)
+    sock = _connect_raw(broker.port, 'pr7-later', 5)
+    publish_packet = _publish_64kib()
+    try:
+        sock.sendall(publish_packet[:8192])
+        header, body = _read_mqtt(sock)
+        if header != 0xE0 or not body or body[0] != 0x95:
+            raise AssertionError('pr7-later got 0x%02x %s' % (header, body.hex()))
+        try:
+            tail = sock.recv(4096)
+        except ConnectionResetError as error:
+            raise AssertionError('pr7-later reset before the second fragment') from error
+        if tail != b'':
+            raise AssertionError('pr7-later expected EOF after 0x95, got %r' % (tail[:16],))
+        time.sleep(0.05)
+        try:
+            sock.sendall(publish_packet[8192:])
+            sock.shutdown(socket.SHUT_WR)
+        except TimeoutError:
+            raise
+        except OSError as error:
+            raise AssertionError('pr7-later second fragment rejected: %s' % error) from error
+        deadline = time.monotonic() + 2.0
+        drained = None
+        while time.monotonic() < deadline:
+            text = (broker.root / 'broker.log').read_text(errors='replace')
+            match = re.search(r'Drained (\d+) unread bytes before close', text)
+            if match:
+                drained = int(match.group(1))
+                break
+            time.sleep(0.02)
+        unread = len(publish_packet) - 4
+        if drained is None or drained < unread:
+            raise AssertionError('pr7-later drain %s, want %s\n%s' % (
+                drained, unread, broker.tail()))
+        if broker.proc.poll() is not None:
+            raise AssertionError('broker exited\n' + broker.tail())
+    finally:
+        sock.close()
+        broker.close()
+
+
 def v311_oversize_still_closes(binary):
     """3.1.1 没有 DISCONNECT，超大包仍应在 2 秒内关掉。"""
     broker = Broker(binary, 1, 30, 10, max_packet_size=1024)
@@ -519,6 +563,7 @@ def main():
     oversize_publish_gets_disconnect_not_rst(args.broker)
     drain_is_bounded(args.broker)
     drain_after_cleanup_still_reads_reason(args.broker)
+    drain_waits_for_later_bytes(args.broker)
     v311_oversize_still_closes(args.broker)
     print('PASS connection lifecycle', flush=True)
 
