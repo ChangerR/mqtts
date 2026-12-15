@@ -226,6 +226,8 @@ struct Config
   EventForwardingConfig event_forwarding;
   MonitoringConfig monitoring;
   AuthConfig auth;
+
+  int effective_thread_count() const;
 };
 
 // 启动时从 Config 冻结，各线程只读共享。不要在连接路径上修改。

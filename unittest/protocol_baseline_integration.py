@@ -50,7 +50,7 @@ class Broker:
                  max_packet_size=1048576, receive_maximum=65535, max_qos=2, monitor=False,
                  implicit_no_local=False, wildcard_subscription_available=True,
                  topic_alias_maximum=None, auth=None, retain_available=True, persistence=False,
-                 retain=None):
+                 retain=None, capture_stdio=True):
         self.root = Path(tempfile.mkdtemp(prefix='mqtts-p02-'))
         with socket.socket() as probe:
             probe.bind(('127.0.0.1', 0))
@@ -90,9 +90,11 @@ class Broker:
         if retain is not None:
             config['retain'] = retain
         (self.root / 'config.json').write_text(json.dumps(config))
+        self.capture_stdio = capture_stdio
         self.log = (self.root / 'broker.log').open('a+')
+        stdio = self.log if capture_stdio else subprocess.DEVNULL
         self.proc = subprocess.Popen(
-            [binary, '-c', str(self.root / 'config.json')], stdout=self.log, stderr=self.log)
+            [binary, '-c', str(self.root / 'config.json')], stdout=stdio, stderr=stdio)
         deadline = time.monotonic() + 8
         while True:
             if self.proc.poll() is not None or time.monotonic() >= deadline:
@@ -163,8 +165,9 @@ class Broker:
         if self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait(timeout=3)
+        stdio = self.log if self.capture_stdio else subprocess.DEVNULL
         self.proc = subprocess.Popen(
-            [self.proc.args[0], '-c', str(self.root / 'config.json')], stdout=self.log, stderr=self.log)
+            [self.proc.args[0], '-c', str(self.root / 'config.json')], stdout=stdio, stderr=stdio)
         deadline = time.monotonic() + 8
         while True:
             if self.proc.poll() is not None or time.monotonic() >= deadline:
@@ -2200,6 +2203,70 @@ def retained_counter_restart(binary):
     print('PASS P0-8 retained counters survive restart', flush=True)
 
 
+def anonymous_connect_log_volume(binary):
+    broker = Broker(binary, 1, 30, 10, capture_stdio=False)
+    try:
+        before = (broker.root / 'broker.log').read_text(errors='replace')
+        for i in range(300):
+            client = Client(broker.port)
+            try:
+                connect(client, 'pr2-anon-%d' % i, 5, 30)
+                disconnect_packet(client, 0)
+            finally:
+                client.close()
+        deadline = time.monotonic() + 8
+        text = ''
+        while time.monotonic() < deadline:
+            text = (broker.root / 'broker.log').read_text(errors='replace')
+            if text.count('Session unregistered globally: pr2-anon-') >= 300:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError('unregister logs %s\n%s' % (
+                text.count('Session unregistered globally: pr2-anon-'), broker.tail()))
+        added = text[len(before):] if text.startswith(before) else text
+        lines = [line for line in added.splitlines() if line.strip()]
+        bad = [line for line in lines if '[warning]' in line or '[error]' in line]
+        if len(bad) > 1:
+            raise AssertionError('warning/error %s\n%s' % (len(bad), '\n'.join(bad[:30])))
+        if len(lines) > 300 * 3 + 50:
+            raise AssertionError('log lines %s, limit %s' % (len(lines), 300 * 3 + 50))
+    finally:
+        broker.close()
+    print('PASS anonymous connect log volume', flush=True)
+
+
+def abrupt_close_is_info_not_error(binary):
+    broker = Broker(binary, 1, 30, 10, capture_stdio=False)
+    try:
+        before = (broker.root / 'broker.log').read_text(errors='replace')
+        for i in range(10):
+            client = Client(broker.port)
+            try:
+                connect(client, 'pr2-rst-%d' % i, 5, 30)
+                client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                client.sock.close()
+            finally:
+                try:
+                    client.sock.close()
+                except OSError:
+                    pass
+        deadline = time.monotonic() + 5
+        text = ''
+        while time.monotonic() < deadline:
+            text = (broker.root / 'broker.log').read_text(errors='replace')
+            if text.count('Failed to receive data') >= 10:
+                break
+            time.sleep(0.05)
+        added = text[len(before):] if text.startswith(before) else text
+        errors = [line for line in added.splitlines() if '[error]' in line]
+        if errors:
+            raise AssertionError('unexpected error logs\n' + '\n'.join(errors[:30]))
+    finally:
+        broker.close()
+    print('PASS abrupt close is info', flush=True)
+
+
 def run(binary):
     for websocket in (False, True):
         will_rejections(binary, websocket)
@@ -2226,6 +2293,8 @@ def run(binary):
     will_delay_and_no_local(binary)
     retain_durable(binary)
     retained_counter_restart(binary)
+    anonymous_connect_log_volume(binary)
+    abrupt_close_is_info_not_error(binary)
 
 
 def main():

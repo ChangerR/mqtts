@@ -369,13 +369,18 @@ int MQTTSocket::recv(char* buf, int& len, int64_t deadline_ms)
           }
           continue;
         } else {
-          LOG_ERROR("Failed to receive data - {}", strerror(errno));
+          const int recv_errno = errno;
+          if (recv_errno == ECONNRESET || recv_errno == EPIPE || recv_errno == ETIMEDOUT) {
+            LOG_INFO("Failed to receive data - {}", strerror(recv_errno));
+          } else {
+            LOG_ERROR("Failed to receive data - {}", strerror(recv_errno));
+          }
           connected_ = false;  // Mark socket as disconnected
           ret = MQ_ERR_SOCKET_RECV;
         }
       } else if (received == 0) {
         // 读侧结束。先不要清 connected_：会话接管要在这之后还能写出 DISCONNECT。
-        LOG_INFO("Connection closed by peer");
+        LOG_DEBUG("Connection closed by peer");
         ret = MQ_ERR_SOCKET;
       } else {
         len = received;

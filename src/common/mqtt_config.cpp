@@ -1,6 +1,8 @@
 #include "mqtt_config.h"
 #include <yaml-cpp/yaml.h>
+#include <algorithm>
 #include <string>
+#include <thread>
 #include "logger.h"
 
 namespace mqtt {
@@ -70,6 +72,15 @@ const std::vector<const char*> kRedisKeys = {
 const std::vector<const char*> kProviderKeys = {"type", "priority", "enabled", "settings"};
 
 }  // namespace
+
+int Config::effective_thread_count() const
+{
+  int count = server.thread_count;
+  if (count == 0) {
+    count = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+  }
+  return count;
+}
 
 ConfigManager::ConfigManager() = default;
 
@@ -337,8 +348,11 @@ int ConfigManager::validate()
     } else if (config_.server.max_connections <= 0) {
       note_error("无效的最大连接数: " + std::to_string(config_.server.max_connections));
       ret = -1;
-    } else if (config_.server.thread_count <= 0) {
+    } else if (config_.server.thread_count < 0) {
       note_error("无效的线程数: " + std::to_string(config_.server.thread_count));
+      ret = -1;
+    } else if (config_.server.backlog < 1) {
+      note_error("无效的 backlog: " + std::to_string(config_.server.backlog));
       ret = -1;
     } else {
       // 验证MQTT配置

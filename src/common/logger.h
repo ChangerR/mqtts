@@ -49,59 +49,44 @@ void clear_trace_id();
 const std::string& current_trace_id();
 }  // namespace mqtt_log_ctx
 
-#define LOG_TRACE(...)      \
-  do {                      \
-    mqtt_log_ctx::ensure_trace_id(); \
-    SPDLOG_LOGGER_TRACE(LOG, __VA_ARGS__); \
+#define MQ_LOG_AT(level, macro, ...)     \
+  do {                                   \
+    if (LOG && LOG->should_log(level)) { \
+      mqtt_log_ctx::ensure_trace_id();   \
+      macro(LOG, __VA_ARGS__);           \
+    }                                    \
   } while (0)
-#define LOG_DEBUG(...)      \
-  do {                      \
-    mqtt_log_ctx::ensure_trace_id(); \
-    SPDLOG_LOGGER_DEBUG(LOG, __VA_ARGS__); \
-  } while (0)
-#define LOG_INFO(...)       \
-  do {                      \
-    mqtt_log_ctx::ensure_trace_id(); \
-    SPDLOG_LOGGER_INFO(LOG, __VA_ARGS__); \
-  } while (0)
-#define LOG_WARN(...)       \
-  do {                      \
-    mqtt_log_ctx::ensure_trace_id(); \
-    SPDLOG_LOGGER_WARN(LOG, __VA_ARGS__); \
-  } while (0)
-#define LOG_ERROR(...)      \
-  do {                      \
-    mqtt_log_ctx::ensure_trace_id(); \
-    SPDLOG_LOGGER_ERROR(LOG, __VA_ARGS__); \
-  } while (0)
-#define LOG_CRITICAL(...)   \
-  do {                      \
-    mqtt_log_ctx::ensure_trace_id(); \
-    SPDLOG_LOGGER_CRITICAL(LOG, __VA_ARGS__); \
-  } while (0)
+#define LOG_TRACE(...) MQ_LOG_AT(spdlog::level::trace, SPDLOG_LOGGER_TRACE, __VA_ARGS__)
+#define LOG_DEBUG(...) MQ_LOG_AT(spdlog::level::debug, SPDLOG_LOGGER_DEBUG, __VA_ARGS__)
+#define LOG_INFO(...) MQ_LOG_AT(spdlog::level::info, SPDLOG_LOGGER_INFO, __VA_ARGS__)
+#define LOG_WARN(...) MQ_LOG_AT(spdlog::level::warn, SPDLOG_LOGGER_WARN, __VA_ARGS__)
+#define LOG_ERROR(...) MQ_LOG_AT(spdlog::level::err, SPDLOG_LOGGER_ERROR, __VA_ARGS__)
+#define LOG_CRITICAL(...) MQ_LOG_AT(spdlog::level::critical, SPDLOG_LOGGER_CRITICAL, __VA_ARGS__)
 
-#define LOG_HEXDUMP(data, len)                                                         \
-  do {                                                                                 \
-    std::string output;                                                                \
-    output.reserve(len * 4 + (len / 16 + 1) * 80);                                     \
-    for (size_t i = 0; i < len; i += 16) {                                             \
-      char line[80];                                                                   \
-      std::string hex;                                                                 \
-      std::string ascii;                                                               \
-      hex.reserve(16 * 3);                                                             \
-      ascii.reserve(16);                                                               \
-      for (size_t j = 0; j < 16 && (i + j) < len; j++) {                               \
-        uint8_t byte = static_cast<uint8_t>(data[i + j]);                              \
-        char hex_byte[4];                                                              \
-        snprintf(hex_byte, sizeof(hex_byte), "%02x ", byte);                           \
-        hex += hex_byte;                                                               \
-        ascii += (byte >= 32 && byte <= 126) ? static_cast<char>(byte) : '.';          \
-      }                                                                                \
-      if (hex.length() < 16 * 3) {                                                     \
-        hex.append(16 * 3 - hex.length(), ' ');                                        \
-      }                                                                                \
-      snprintf(line, sizeof(line), "%06zx: %s |%s|\n", i, hex.c_str(), ascii.c_str()); \
-      output += line;                                                                  \
-    }                                                                                  \
-    LOG_INFO("\n{}", output);                                                          \
+#define LOG_HEXDUMP(data, len)                                                           \
+  do {                                                                                   \
+    if (LOG && LOG->should_log(spdlog::level::debug)) {                                  \
+      std::string output;                                                                \
+      output.reserve(len * 4 + (len / 16 + 1) * 80);                                     \
+      for (size_t i = 0; i < len; i += 16) {                                             \
+        char line[80];                                                                   \
+        std::string hex;                                                                 \
+        std::string ascii;                                                               \
+        hex.reserve(16 * 3);                                                             \
+        ascii.reserve(16);                                                               \
+        for (size_t j = 0; j < 16 && (i + j) < len; j++) {                               \
+          uint8_t byte = static_cast<uint8_t>(data[i + j]);                              \
+          char hex_byte[4];                                                              \
+          snprintf(hex_byte, sizeof(hex_byte), "%02x ", byte);                           \
+          hex += hex_byte;                                                               \
+          ascii += (byte >= 32 && byte <= 126) ? static_cast<char>(byte) : '.';          \
+        }                                                                                \
+        if (hex.length() < 16 * 3) {                                                     \
+          hex.append(16 * 3 - hex.length(), ' ');                                        \
+        }                                                                                \
+        snprintf(line, sizeof(line), "%06zx: %s |%s|\n", i, hex.c_str(), ascii.c_str()); \
+        output += line;                                                                  \
+      }                                                                                  \
+      LOG_INFO("\n{}", output);                                                          \
+    }                                                                                    \
   } while (0)
