@@ -1,4 +1,5 @@
 #pragma once
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <cstddef>
 #include <cstdint>
@@ -24,6 +25,12 @@ class MQTTSocket
   // Socket operations
   int listen(const char* ip, int port, bool reuse = true, int backlog = 128);
   int accept(MQTTSocket*& client);  // 返回具体错误码
+  // 只做 accept，不分配对象。EAGAIN 返回 MQ_ERR_SOCKET_ACCEPT_WOULDBLOCK。
+  int accept_raw(int& fd, struct sockaddr_in& addr, socklen_t& len);
+  // 在调用线程用 root 分配器构造客户端 socket，失败时关闭 fd。
+  // root 分配器是线程局部的，必须在最终处理该连接的线程上调用。
+  static int adopt_accepted(int fd, const struct sockaddr_in& addr, socklen_t len,
+                            MQTTSocket*& client);
   int connect(const char* ip, int port);
   // Fill peer_addr_/peer_port_ from an address already returned by accept().
   // getpeername() can fail after a RST even when accept() supplied the endpoint.
