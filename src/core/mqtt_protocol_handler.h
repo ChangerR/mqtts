@@ -45,6 +45,7 @@ constexpr int kEventLoopPendingDrainBatch = 512;
 
 // 前向声明
 class GlobalSessionManager;
+struct FanoutResult;
 
 class MQTTProtocolHandler
 {
@@ -97,6 +98,9 @@ class MQTTProtocolHandler
   int handle_connect(const ConnectPacket* packet);
   int handle_connack(const ConnAckPacket* packet);
   int handle_publish(PublishPacket* packet);
+  // close_connection 为 true 时不发确认，由调用方关闭连接。
+  ReasonCode decide_publish_ack(int forward_ret, const FanoutResult& fanout, uint8_t qos,
+                                bool& close_connection) const;
   // 认证之前解析入站别名。成功时主题已替换，topic_alias 已清零。
   // 失败时不关闭连接，由 TCP 和 WebSocket 各自发送 DISCONNECT。
   InboundTopicAliases::Result apply_inbound_topic_alias(PublishPacket* packet);

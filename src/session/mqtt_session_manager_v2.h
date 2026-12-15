@@ -247,6 +247,21 @@ class ThreadLocalSessionManager
   int internal_process_messages(int max_process_count);
 };
 
+struct FanoutResult
+{
+  uint32_t matched = 0;           // 去重后的在线投递目标数（不含集群远端）
+  uint32_t accepted = 0;          // 成功入队的目标数
+  uint32_t rejected_quota = 0;    // 因队列/配额拒绝的目标数
+  uint32_t unavailable = 0;       // 目标不在线或找不到所属线程
+  bool durable_accepted = false;  // 持久化/保留写入已接收（含离线持久会话）
+  bool remote_forwarded = false;  // 已交给集群远端
+};
+
+// 远端投递只在本地计数非负、且远端确实投出时累加。
+// 负错误码不能和投递数相加；远端 0 投递不计入 accepted。
+void account_remote_delivery(int& delivered_count, int remote_delivered_count,
+                             FanoutResult& fanout);
+
 /**
  * @brief 全局会话管理器，管理所有线程的ThreadLocalSessionManager
  * 优化设计：程序启动时确定线程数，运行时无锁冲突
@@ -332,6 +347,8 @@ class GlobalSessionManager
    */
   int forward_publish_by_topic(const MQTTString& topic, const PublishPacket& packet,
                                const MQTTString& sender_client_id);
+  int forward_publish_by_topic(const MQTTString& topic, const PublishPacket& packet,
+                               const MQTTString& sender_client_id, FanoutResult& result);
 
   /**
    * @brief 转发PUBLISH消息到订阅指定主题的所有客户端（使用共享内容，内存优化版本）
@@ -473,6 +490,9 @@ class GlobalSessionManager
   void note_retained_delta(int64_t messages, int64_t bytes);
   void note_retained_not_stored();
   void note_retained_delivery_truncated();
+  void note_publish_quota_nack();
+  void note_publish_quota_acked_v3();
+  void note_publish_target_rejects(uint64_t count);
   void collect_protocol_counters(ProtocolCounterSnapshot& out) const;
 
   // 只保护内存里的“订阅可见”和“保留快照”。不得跨过 socket 写、fsync 或 RPC。
@@ -666,10 +686,15 @@ class GlobalSessionManager
    */
   int forward_publish_via_router(const MQTTString& topic, const PublishPacket& packet,
                                 const MQTTString& sender_client_id);
+  int forward_publish_via_router(const MQTTString& topic, const PublishPacket& packet,
+                                 const MQTTString& sender_client_id, FanoutResult& result);
   int forward_publish_cluster(const MQTTString& topic,
                               const PublishPacket& packet,
                               const MQTTString& sender_client_id,
                               int& delivered_count);
+  int forward_publish_cluster(const MQTTString& topic, const PublishPacket& packet,
+                              const MQTTString& sender_client_id, int& delivered_count,
+                              FanoutResult& result);
 
   /**
    * @brief 检查路由器是否可用
@@ -767,6 +792,30 @@ class GlobalSessionManager
   void rollback_retained(const std::string& topic, bool had_previous, const RetainedCopy& previous,
                          const SharedMessageContent* installed);
   void restore_retained_messages();
+
+  struct PlannedDelivery
+  {
+    MQTTString client_id;
+    uint8_t qos = 0;
+    bool retain = false;
+    uint8_t subscription_qos = 0;
+  };
+
+  static std::vector<PlannedDelivery> plan_subscription_deliveries(
+      const std::vector<SubscriberInfo>& subscribers, const std::string& sender_id,
+      uint8_t message_qos, bool message_retain, bool implicit_no_local);
+  int publish_retained_and_durable(const MQTTString& topic, const PublishPacket& packet,
+                                   const MQTTString& sender_client_id, const std::string& sender_id,
+                                   bool expired_now, std::vector<std::string>& persisted_targets,
+                                   size_t& persisted_count, std::vector<PlannedDelivery>& planned,
+                                   int& lookup, bool& planned_ready, FanoutResult& result);
+  int plan_live_targets(const MQTTString& topic, const std::string& sender_id, uint8_t message_qos,
+                        bool message_retain, std::vector<PlannedDelivery>& planned, int& lookup);
+  int fanout_live_targets(const MQTTString& topic, const PublishPacket& packet,
+                          const MQTTString& sender_client_id,
+                          const std::vector<std::string>& persisted_targets, size_t persisted_count,
+                          const std::vector<PlannedDelivery>& planned, int& forwarded_count,
+                          FanoutResult& result);
 };
 
 // 单例访问

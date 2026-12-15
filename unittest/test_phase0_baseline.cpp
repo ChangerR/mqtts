@@ -329,6 +329,9 @@ TEST(Phase0Counters, ThreadCountersAggregateIntoJson)
   manager.note_retained_delta(-1, -4);
   manager.note_retained_not_stored();
   manager.note_retained_delivery_truncated();
+  manager.note_publish_quota_nack();
+  manager.note_publish_quota_acked_v3();
+  manager.note_publish_target_rejects(3);
 
   mqtt::ProtocolCounterSnapshot snapshot;
   manager.collect_protocol_counters(snapshot);
@@ -350,6 +353,9 @@ TEST(Phase0Counters, ThreadCountersAggregateIntoJson)
   EXPECT_EQ(snapshot.retained_bytes, 5u);
   EXPECT_EQ(snapshot.retained_not_stored, 1u);
   EXPECT_EQ(snapshot.retained_delivery_truncated, 1u);
+  EXPECT_EQ(snapshot.publish_quota_nacks, 1u);
+  EXPECT_EQ(snapshot.publish_quota_acked_v3, 1u);
+  EXPECT_EQ(snapshot.publish_target_rejects, 3u);
 
   const std::string json_path = "/tmp/mqtts-phase0-counters.json";
   mqtt::ProcessMonitor monitor(&manager, 5);
@@ -358,13 +364,27 @@ TEST(Phase0Counters, ThreadCountersAggregateIntoJson)
 
   std::ifstream input(json_path);
   std::string json((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-  for (const char* field : {"\"publish_received\"", "\"publish_received_bytes\"", "\"publish_sent\"",
-                            "\"publish_sent_bytes\"", "\"bytes_received\"", "\"bytes_sent\"",
-                            "\"keepalive_timeouts\"", "\"connect_timeouts\"", "\"session_takeovers\"",
-                            "\"malformed_packet_disconnects\"", "\"outbound_packet_size_drops\"",
-                            "\"inflight_window_delays\"", "\"wills_published\"", "\"wills_rejected\"",
-                            "\"retained_messages\"", "\"retained_bytes\"", "\"retained_not_stored\"",
-                            "\"retained_delivery_truncated\""}) {
+  for (const char* field : {"\"publish_received\"",
+                            "\"publish_received_bytes\"",
+                            "\"publish_sent\"",
+                            "\"publish_sent_bytes\"",
+                            "\"bytes_received\"",
+                            "\"bytes_sent\"",
+                            "\"keepalive_timeouts\"",
+                            "\"connect_timeouts\"",
+                            "\"session_takeovers\"",
+                            "\"malformed_packet_disconnects\"",
+                            "\"outbound_packet_size_drops\"",
+                            "\"inflight_window_delays\"",
+                            "\"wills_published\"",
+                            "\"wills_rejected\"",
+                            "\"retained_messages\"",
+                            "\"retained_bytes\"",
+                            "\"retained_not_stored\"",
+                            "\"retained_delivery_truncated\"",
+                            "\"publish_quota_nacks\"",
+                            "\"publish_quota_acked_v3\"",
+                            "\"publish_target_rejects\""}) {
     EXPECT_NE(json.find(field), std::string::npos) << field;
   }
   EXPECT_NE(json.find("\"publish_received\": 2"), std::string::npos);
@@ -380,6 +400,9 @@ TEST(Phase0Counters, ThreadCountersAggregateIntoJson)
   EXPECT_NE(json.find("\"retained_bytes\": 5"), std::string::npos);
   EXPECT_NE(json.find("\"retained_not_stored\": 1"), std::string::npos);
   EXPECT_NE(json.find("\"retained_delivery_truncated\": 1"), std::string::npos);
+  EXPECT_NE(json.find("\"publish_quota_nacks\": 1"), std::string::npos);
+  EXPECT_NE(json.find("\"publish_quota_acked_v3\": 1"), std::string::npos);
+  EXPECT_NE(json.find("\"publish_target_rejects\": 3"), std::string::npos);
   ::unlink(json_path.c_str());
 }
 

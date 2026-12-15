@@ -404,6 +404,31 @@ TEST_F(GlobalSessionManagerRouterTest, UnsubscribeWithRouter)
   ASSERT_EQ(request.topic_filter, topic_filter);
 }
 
+TEST(RemoteDeliveryAccounting, NegativeLocalErrorIsNotAddedToRemoteCount)
+{
+  FanoutResult fanout;
+  int delivered = MQ_ERR_PUBLISH_QUOTA;
+  account_remote_delivery(delivered, 1, fanout);
+  EXPECT_EQ(delivered, MQ_ERR_PUBLISH_QUOTA);
+  EXPECT_EQ(fanout.accepted, 0u);
+  EXPECT_FALSE(fanout.remote_forwarded);
+
+  delivered = 4;
+  account_remote_delivery(delivered, -100, fanout);
+  EXPECT_EQ(delivered, 4);
+  EXPECT_EQ(fanout.accepted, 0u);
+
+  account_remote_delivery(delivered, 0, fanout);
+  EXPECT_EQ(delivered, 4);
+  EXPECT_EQ(fanout.accepted, 0u);
+  EXPECT_FALSE(fanout.remote_forwarded);
+
+  account_remote_delivery(delivered, 3, fanout);
+  EXPECT_EQ(delivered, 7);
+  EXPECT_EQ(fanout.accepted, 3u);
+  EXPECT_TRUE(fanout.remote_forwarded);
+}
+
 TEST_F(GlobalSessionManagerRouterTest, PublishViaRouter)
 {
   MockRouterRpcClient* mock_client =

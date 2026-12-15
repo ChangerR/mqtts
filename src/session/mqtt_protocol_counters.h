@@ -27,6 +27,9 @@ struct alignas(64) ProtocolCounters {
   std::atomic<uint64_t> retained_bytes;
   std::atomic<uint64_t> retained_not_stored;
   std::atomic<uint64_t> retained_delivery_truncated;
+  std::atomic<uint64_t> publish_quota_nacks;
+  std::atomic<uint64_t> publish_quota_acked_v3;
+  std::atomic<uint64_t> publish_target_rejects;
 
   ProtocolCounters()
       : publish_received(0),
@@ -46,7 +49,10 @@ struct alignas(64) ProtocolCounters {
         retained_messages(0),
         retained_bytes(0),
         retained_not_stored(0),
-        retained_delivery_truncated(0)
+        retained_delivery_truncated(0),
+        publish_quota_nacks(0),
+        publish_quota_acked_v3(0),
+        publish_target_rejects(0)
   {
   }
 
@@ -76,6 +82,9 @@ struct ProtocolCounterSnapshot {
   uint64_t retained_bytes = 0;
   uint64_t retained_not_stored = 0;
   uint64_t retained_delivery_truncated = 0;
+  uint64_t publish_quota_nacks = 0;
+  uint64_t publish_quota_acked_v3 = 0;
+  uint64_t publish_target_rejects = 0;
 
   void add(const ProtocolCounters& counters)
   {
@@ -100,6 +109,9 @@ struct ProtocolCounterSnapshot {
     retained_not_stored += counters.retained_not_stored.load(std::memory_order_relaxed);
     retained_delivery_truncated +=
         counters.retained_delivery_truncated.load(std::memory_order_relaxed);
+    publish_quota_nacks += counters.publish_quota_nacks.load(std::memory_order_relaxed);
+    publish_quota_acked_v3 += counters.publish_quota_acked_v3.load(std::memory_order_relaxed);
+    publish_target_rejects += counters.publish_target_rejects.load(std::memory_order_relaxed);
   }
 };
 
