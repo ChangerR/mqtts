@@ -32,7 +32,10 @@ const std::vector<const char*> kMqttKeys = {"max_packet_size",
                                             "topic_alias_maximum",
                                             "receive_maximum",
                                             "allow_mqtt3x",
-                                            "v3_quota_exceeded_action"};
+                                            "v3_quota_exceeded_action",
+                                            "max_queued_messages_per_session",
+                                            "max_queued_messages_per_thread",
+                                            "publish_backpressure_max_wait_ms"};
 const std::vector<const char*> kMqttDeprecated = {"keep_alive_default"};
 const std::vector<const char*> kMemoryKeys = {"client_max_size"};
 const std::vector<const char*> kRetainKeys = {"max_messages", "max_payload_bytes", "max_total_bytes",
@@ -375,6 +378,18 @@ int ConfigManager::validate()
                  config_.mqtt.v3_quota_exceeded_action != "disconnect") {
         note_error("mqtt.v3_quota_exceeded_action 只允许 ack 或 disconnect");
         ret = -1;
+      } else if (config_.mqtt.max_queued_messages_per_session < 1) {
+        note_error("mqtt.max_queued_messages_per_session 必须大于等于 1");
+        ret = -1;
+      } else if (config_.mqtt.max_queued_messages_per_thread <
+                 config_.mqtt.max_queued_messages_per_session) {
+        note_error(
+            "mqtt.max_queued_messages_per_thread 不得小于 mqtt.max_queued_messages_per_session");
+        ret = -1;
+      } else if (config_.mqtt.publish_backpressure_max_wait_ms < 0 ||
+                 config_.mqtt.publish_backpressure_max_wait_ms > 5000) {
+        note_error("mqtt.publish_backpressure_max_wait_ms 必须在 0 到 5000 之间");
+        ret = -1;
       } else {
         // 读缓冲和解析出的报文各占一份完整报文，另留 128KiB
         // 给连接状态（别名表、会话属性、遗嘱等）。
@@ -505,6 +520,29 @@ void ConfigManager::parse_mqtt_config(const YAML::Node& node)
 
   if (node["v3_quota_exceeded_action"]) {
     config_.mqtt.v3_quota_exceeded_action = node["v3_quota_exceeded_action"].as<std::string>();
+  }
+
+  if (node["max_queued_messages_per_session"]) {
+    const uint64_t value = node["max_queued_messages_per_session"].as<uint64_t>();
+    if (value < 1 || value > 0xffffffffu) {
+      note_error("mqtt.max_queued_messages_per_session 必须在 1 到 4294967295 之间");
+    } else {
+      config_.mqtt.max_queued_messages_per_session = static_cast<uint32_t>(value);
+    }
+  }
+
+  if (node["max_queued_messages_per_thread"]) {
+    const uint64_t value = node["max_queued_messages_per_thread"].as<uint64_t>();
+    if (value < 1 || value > 0xffffffffu) {
+      note_error("mqtt.max_queued_messages_per_thread 必须在 1 到 4294967295 之间");
+    } else {
+      config_.mqtt.max_queued_messages_per_thread = static_cast<uint32_t>(value);
+    }
+  }
+
+  if (node["publish_backpressure_max_wait_ms"]) {
+    config_.mqtt.publish_backpressure_max_wait_ms =
+        node["publish_backpressure_max_wait_ms"].as<int>();
   }
 }
 

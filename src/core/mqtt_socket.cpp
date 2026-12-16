@@ -205,6 +205,7 @@ int MQTTSocket::send(const uint8_t* buf, int len, int timeout_ms)
         if (errno == EINTR)
           continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          send_blocked_ = true;
           // libco permits one epoll waiter per descriptor. The receive
           // coroutine may already be waiting on fd_; a second registration
           // can lose the write wakeup and stall until its timeout. A duplicate
@@ -301,6 +302,7 @@ int MQTTSocket::send_parts(const uint8_t* head, int head_len, const uint8_t* bod
       if (errno == EINTR)
         continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        send_blocked_ = true;
         int write_poll = static_cast<int>(::syscall(SYS_fcntl, fd_, F_DUPFD_CLOEXEC, 0));
         auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                              deadline - std::chrono::steady_clock::now())

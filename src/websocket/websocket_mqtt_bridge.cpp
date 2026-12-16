@@ -1038,8 +1038,9 @@ int WebSocketMQTTBridge::publish_message(const std::string& client_id, const std
     mqtt::MQTTString mqtt_topic = mqtt::to_mqtt_string(topic, allocator_);
     mqtt::MQTTString mqtt_client_id = mqtt::to_mqtt_string(client_id, allocator_);
     mqtt::FanoutResult fanout;
-    const int forward_ret =
-        session_manager_->forward_publish_by_topic(mqtt_topic, packet, mqtt_client_id, fanout);
+    const int forward_ret = session_manager_->forward_publish_by_topic(
+        mqtt_topic, packet, mqtt_client_id, fanout,
+        effective_limits().publish_backpressure_max_wait_ms);
     const auto protocol = client_protocol_versions_.find(client_id);
     const int version = protocol == client_protocol_versions_.end() ? 0 : protocol->second;
     const bool v5 = version >= 5;

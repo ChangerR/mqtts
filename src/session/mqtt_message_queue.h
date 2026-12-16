@@ -11,6 +11,25 @@
 
 namespace mqtt {
 
+class ThreadLocalSessionManager;
+
+// 一个会话已入队未完成的消息数，以及最近一次被判定为慢消费者的时刻。
+// queued 与 last_stall_ms 可被发布线程和会话所属线程同时访问，只用 relaxed/acquire/release。
+struct SessionQueueBudget
+{
+  std::atomic<uint32_t> queued;
+  std::atomic<int64_t> last_stall_ms;
+  SessionQueueBudget() : queued(0), last_stall_ms(0) {}
+};
+
+// 最后一份 shared_ptr 释放时归还会话和线程配额。拷贝共享同一份令牌，只会归还一次。
+struct QueueToken
+{
+  ThreadLocalSessionManager* owner;
+  std::shared_ptr<SessionQueueBudget> budget;
+  QueueToken() : owner(NULL) {}
+};
+
 /**
  * @brief 共享的消息内容（不包含session特定信息）
  * 用于在多个session之间共享同一消息内容，减少内存占用
@@ -166,6 +185,8 @@ struct PendingMessageInfo
   SharedMessageContentPtr content;                     // 共享的消息内容
   MQTTString target_client_id;                         // 目标客户端ID
   std::chrono::steady_clock::time_point enqueue_time;  // 入队时间戳
+  std::shared_ptr<SessionQueueBudget> budget;          // 目标会话配额，可空
+  std::shared_ptr<QueueToken> queue_token;  // 入队成功后持有，最后一份释放时归还配额
 
   // 构造函数 - 从消息基本信息创建
   PendingMessageInfo(const MQTTString& topic, const MQTTByteVector& payload, uint8_t qos,

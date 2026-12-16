@@ -209,6 +209,34 @@ bool persisted_target_contains(const std::vector<std::string>& persisted_targets
 
 const int kDispatcherIdleWaitMs = 100;
 const int kDispatchBatch = 1024;
+const int kStallWindowMs = 100;
+const uint32_t kDispatchBurstPerClient = 32;
+const uint32_t kMaxInWorkerPerClient = 256;
+const int64_t kQos0FreshnessMs = 5000;
+
+int64_t steady_ms_now()
+{
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+int64_t steady_ms_at(std::chrono::steady_clock::time_point when)
+{
+  return std::chrono::duration_cast<std::chrono::milliseconds>(when.time_since_epoch()).count();
+}
+
+bool budget_is_stalled(const SessionQueueBudget& budget, int64_t now_ms, uint32_t session_low)
+{
+  const int64_t last = budget.last_stall_ms.load(std::memory_order_acquire);
+  bool stalled = false;
+  if (last != 0) {
+    // 100ms 内刚写阻塞，或者积压还没回到低水位，都算慢消费者，发布者不再等。
+    stalled = (now_ms - last) < kStallWindowMs ||
+              budget.queued.load(std::memory_order_relaxed) > session_low;
+  }
+  return stalled;
+}
 
 }  // namespace
 
@@ -226,7 +254,11 @@ ThreadLocalSessionManager::ThreadLocalSessionManager(std::thread::id thread_id,
       dispatcher_running_(false),
       dispatcher_stop_(false),
       inbox_count_(0),
-      dispatch_blocked_(false)
+      dispatch_blocked_(false),
+      queued_total_(0),
+      session_cap_(2000),
+      thread_cap_(100000),
+      backlog_messages_(0)
 {
   // 构造函数只做简单的成员变量初始化
   // 复杂的初始化逻辑移到init()方法中
@@ -296,11 +328,18 @@ ThreadLocalSessionManager::~ThreadLocalSessionManager()
 
   sessions_.clear();
 
-  // 清空待发送队列
-  while (!pending_messages_.empty()) {
-    pending_messages_.pop_front();
-    note_inbox_removed(1);
+  // 清空待发送队列。消息析构时归还配额。
+  const size_t pending_left = pending_messages_.size();
+  release_messages(pending_messages_);
+  note_inbox_removed(pending_left);
+  for (std::unordered_map<std::string, ClientBacklog>::iterator it = backlogs_.begin();
+       it != backlogs_.end(); ++it) {
+    release_messages(it->second.messages);
   }
+  backlogs_.clear();
+  ready_clients_.clear();
+  backlog_messages_ = 0;
+  inbox_swap_.clear();
 
   // 通知所有等待的协程退出
   new_message_cond_.broadcast();
@@ -419,6 +458,68 @@ SafeHandlerRef ThreadLocalSessionManager::get_safe_handler(const MQTTString& cli
   return SafeHandlerRef();  // 返回空引用
 }
 
+void ThreadLocalSessionManager::set_queue_limits(uint32_t session_cap, uint32_t thread_cap)
+{
+  session_cap_ = session_cap < 1 ? 1 : session_cap;
+  thread_cap_ = thread_cap < session_cap_ ? session_cap_ : thread_cap;
+}
+
+void ThreadLocalSessionManager::destroy_queue_token(QueueToken* token)
+{
+  if (token != NULL) {
+    if (token->owner != NULL) {
+      token->owner->note_queue_released(token->budget);
+    }
+    delete token;
+  }
+}
+
+void ThreadLocalSessionManager::note_queue_released(
+    const std::shared_ptr<SessionQueueBudget>& budget)
+{
+  if (budget) {
+    uint32_t queued = budget->queued.load(std::memory_order_relaxed);
+    if (queued > 0) {
+      budget->queued.fetch_sub(1, std::memory_order_relaxed);
+    }
+  }
+  size_t total = queued_total_.load(std::memory_order_relaxed);
+  if (total > 0) {
+    queued_total_.fetch_sub(1, std::memory_order_relaxed);
+  }
+}
+
+int ThreadLocalSessionManager::admit_queued(const std::shared_ptr<SessionQueueBudget>& budget,
+                                            std::shared_ptr<QueueToken>& token)
+{
+  int ret = MQ_SUCCESS;
+  token.reset();
+  const bool session_full =
+      budget && budget->queued.load(std::memory_order_relaxed) >= session_cap_;
+  const bool thread_full = queued_total_.load(std::memory_order_relaxed) >= thread_cap_;
+  if (session_full || thread_full) {
+    // 发布线程会调用到目标线程的计数器。字段是 atomic，relaxed 只用于汇总。
+    protocol_counters_.publish_target_rejects.fetch_add(1, std::memory_order_relaxed);
+    log_queue_full("session or thread queue cap");
+    ret = MQ_ERR_QUEUE_FULL;
+  } else {
+    if (budget) {
+      budget->queued.fetch_add(1, std::memory_order_relaxed);
+    }
+    queued_total_.fetch_add(1, std::memory_order_relaxed);
+    QueueToken* created = new QueueToken();
+    created->owner = this;
+    created->budget = budget;
+    token.reset(created, &ThreadLocalSessionManager::destroy_queue_token);
+  }
+  return ret;
+}
+
+void ThreadLocalSessionManager::release_messages(std::deque<PendingMessage>& messages)
+{
+  messages.clear();
+}
+
 int ThreadLocalSessionManager::enqueue_message(const PendingMessage& message)
 {
   int ret = MQ_SUCCESS;
@@ -428,22 +529,24 @@ int ThreadLocalSessionManager::enqueue_message(const PendingMessage& message)
   } else if (from_mqtt_string(message.get_target_client_id()).empty()) {
     LOG_ERROR("Target client ID cannot be empty");
     ret = MQ_ERR_PARAM_V2;
-  } else if (get_pending_message_count() >= 10000) {
-    log_queue_full("cannot enqueue more messages");
-    ret = MQ_ERR_QUEUE_FULL;
   } else {
-    {
-      std::lock_guard<std::mutex> lock(queue_mutex_);
-      pending_messages_.push_back(message);
-      has_new_messages_.store(true);
-      note_inbox_added(1);
+    PendingMessage queued(message);
+    if (MQ_FAIL(admit_queued(queued.budget, queued.queue_token))) {
+      ret = MQ_ERR_QUEUE_FULL;
+    } else {
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        pending_messages_.push_back(queued);
+        has_new_messages_.store(true);
+        note_inbox_added(1);
+      }
+
+      new_message_cond_.signal();
+      wake_dispatcher();
+
+      LOG_DEBUG("Message enqueued for client: {} (queue size: {})",
+                from_mqtt_string(message.get_target_client_id()), get_pending_message_count());
     }
-
-    new_message_cond_.signal();
-    wake_dispatcher();
-
-    LOG_DEBUG("Message enqueued for client: {} (queue size: {})",
-              from_mqtt_string(message.get_target_client_id()), get_pending_message_count());
   }
 
   return ret;
@@ -451,6 +554,13 @@ int ThreadLocalSessionManager::enqueue_message(const PendingMessage& message)
 
 int ThreadLocalSessionManager::enqueue_shared_message(const SharedMessageContentPtr& content,
                                                       const MQTTString& target_client_id)
+{
+  return enqueue_shared_message(content, target_client_id, std::shared_ptr<SessionQueueBudget>());
+}
+
+int ThreadLocalSessionManager::enqueue_shared_message(
+    const SharedMessageContentPtr& content, const MQTTString& target_client_id,
+    const std::shared_ptr<SessionQueueBudget>& budget)
 {
   int ret = MQ_SUCCESS;
 
@@ -461,14 +571,12 @@ int ThreadLocalSessionManager::enqueue_shared_message(const SharedMessageContent
     LOG_ERROR("Target client ID cannot be empty");
     ret = MQ_ERR_PARAM_V2;
   } else {
-    // Pre-check queue capacity
-    if (get_pending_message_count() >= 10000) {
-      log_queue_full("cannot enqueue shared message");
+    PendingMessageInfo message_info(content, target_client_id);
+    PendingMessage message(message_info);
+    message.budget = budget;
+    if (MQ_FAIL(admit_queued(message.budget, message.queue_token))) {
       ret = MQ_ERR_QUEUE_FULL;
     } else {
-      PendingMessageInfo message_info(content, target_client_id);
-      PendingMessage message(message_info);
-
       {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         pending_messages_.push_back(message);
@@ -488,48 +596,53 @@ int ThreadLocalSessionManager::enqueue_shared_message(const SharedMessageContent
 }
 
 int ThreadLocalSessionManager::enqueue_shared_messages(
-    const SharedMessageContentPtr& content, const std::vector<MQTTString>& target_client_ids)
+    const SharedMessageContentPtr& content, const std::vector<MQTTString>& target_client_ids,
+    const std::vector<std::shared_ptr<SessionQueueBudget>>& budgets, uint32_t& rejected)
 {
-  int ret = MQ_SUCCESS;
+  int ret = 0;
+  rejected = 0;
 
   if (!content.is_valid()) {
     LOG_ERROR("Cannot enqueue invalid shared message content");
     ret = MQ_ERR_PARAM_V2;
   } else if (target_client_ids.empty()) {
     LOG_DEBUG("Target client IDs list is empty, nothing to enqueue");
-    // 空列表不是错误，但也不需要处理
   } else {
-    // Pre-check queue capacity for batch operation
-    size_t current_queue_size = get_pending_message_count();
-    if (current_queue_size + target_client_ids.size() >= 10000) {
-      log_queue_full("batch enqueue would exceed capacity", target_client_ids.size());
-      ret = MQ_ERR_QUEUE_FULL;
-    } else {
+    std::deque<PendingMessage> accepted;
+    for (size_t i = 0; i < target_client_ids.size(); ++i) {
+      const MQTTString& client_id = target_client_ids[i];
+      if (from_mqtt_string(client_id).empty()) {
+        LOG_WARN("Skipping empty client ID in batch enqueue");
+      } else {
+        PendingMessageInfo message_info(content, client_id);
+        PendingMessage message(message_info);
+        if (i < budgets.size()) {
+          message.budget = budgets[i];
+        }
+        if (MQ_FAIL(admit_queued(message.budget, message.queue_token))) {
+          ++rejected;
+        } else {
+          accepted.push_back(message);
+        }
+      }
+    }
+    ret = static_cast<int>(accepted.size());
+    if (!accepted.empty()) {
       {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         size_t added = 0;
-
-        for (const MQTTString& client_id : target_client_ids) {
-          if (from_mqtt_string(client_id).empty()) {
-            LOG_WARN("Skipping empty client ID in batch enqueue");
-            continue;
-          }
-
-          PendingMessageInfo message_info(content, client_id);
-          PendingMessage message(message_info);
-          pending_messages_.push_back(message);
-          added++;
+        while (!accepted.empty()) {
+          pending_messages_.push_back(accepted.front());
+          accepted.pop_front();
+          ++added;
         }
-
         has_new_messages_.store(true);
         note_inbox_added(added);
       }
-
       new_message_cond_.signal();
       wake_dispatcher();
-
-      LOG_DEBUG("Shared messages enqueued for {} clients (queue size: {})",
-                target_client_ids.size(), get_pending_message_count());
+      LOG_DEBUG("Shared messages enqueued for {} clients (queue size: {})", ret,
+                get_pending_message_count());
     }
   }
 
@@ -665,6 +778,46 @@ void ThreadLocalSessionManager::on_worker_capacity_freed()
   }
 }
 
+void ThreadLocalSessionManager::on_send_task_done(size_t worker_id, WorkerSendTask& task)
+{
+  task.queue_token.reset();
+  const std::string key = from_mqtt_string(task.get_target_client_id());
+  std::unordered_map<std::string, ClientBacklog>::iterator found = backlogs_.find(key);
+  if (found != backlogs_.end()) {
+    ClientBacklog& backlog = found->second;
+    if (backlog.in_worker > 0) {
+      --backlog.in_worker;
+    }
+    if (!backlog.messages.empty() && !backlog.ready && !backlog.worker_blocked &&
+        backlog.in_worker < kMaxInWorkerPerClient) {
+      ready_clients_.push_back(key);
+      backlog.ready = true;
+    }
+    if (backlog.messages.empty() && backlog.in_worker == 0) {
+      backlogs_.erase(found);
+    }
+  }
+  if (worker_id < blocked_by_worker_.size()) {
+    const std::vector<std::string> blocked = blocked_by_worker_[worker_id];
+    blocked_by_worker_[worker_id].clear();
+    for (size_t i = 0; i < blocked.size(); ++i) {
+      std::unordered_map<std::string, ClientBacklog>::iterator waiting = backlogs_.find(blocked[i]);
+      if (waiting != backlogs_.end()) {
+        waiting->second.worker_blocked = false;
+        if (!waiting->second.messages.empty() && !waiting->second.ready &&
+            waiting->second.in_worker < kMaxInWorkerPerClient) {
+          ready_clients_.push_back(blocked[i]);
+          waiting->second.ready = true;
+        }
+      }
+    }
+  }
+  if (dispatch_blocked_) {
+    dispatch_blocked_ = false;
+    wake_dispatcher();
+  }
+}
+
 void ThreadLocalSessionManager::start_dispatcher()
 {
   int ret = dispatch_notifier_.init();
@@ -751,7 +904,7 @@ void ThreadLocalSessionManager::dispatch_bridge_main()
 void ThreadLocalSessionManager::dispatcher_main()
 {
   while (!dispatcher_stop_.load(std::memory_order_acquire)) {
-    if (!has_inbox_work()) {
+    if (!has_inbox_work() && backlog_messages_ == 0) {
       (void)dispatch_cond_.wait(kDispatcherIdleWaitMs);
     }
     if (dispatcher_stop_.load(std::memory_order_acquire)) {
@@ -759,8 +912,8 @@ void ThreadLocalSessionManager::dispatcher_main()
     }
     (void)process_control_messages();
     const int dispatched = process_pending_messages_nowait(kDispatchBatch);
-    const bool inbox_left = has_inbox_work();
-    if (!inbox_left) {
+    const bool more = has_inbox_work() || backlog_messages_ != 0;
+    if (!more) {
       dispatch_blocked_ = false;
     } else if (dispatched > 0) {
       dispatch_blocked_ = false;
@@ -780,66 +933,122 @@ int ThreadLocalSessionManager::process_pending_messages_nowait(int max_process_c
     LOG_WARN("Worker pool not available, falling back to direct processing");
     ret = internal_process_messages(max_process_count);
   } else {
-    if (max_process_count < 0) {
-      max_process_count = 0;  // 0表示处理所有
-    }
-    int dispatched_count = 0;
-    while (dispatched_count != max_process_count) {
-      PendingMessage message(PublishPacket{}, MQTTString(), MQTTString());
-      bool has_message = false;
-      bool worker_full = false;
-      MQTTString full_client_id;
-
-      // Peek the front and pop only when the destination worker has a free slot.
-      // On a rare submit race, push_front the moved message back (O(1)).
+    if (max_process_count <= 0) {
+      ret = 0;
+    } else {
+      const size_t workers = worker_pool_->worker_count();
+      if (blocked_by_worker_.size() != workers) {
+        blocked_by_worker_.assign(workers, std::vector<std::string>());
+      }
       {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         if (!pending_messages_.empty()) {
-          if (worker_pool_->free_capacity_for(pending_messages_.front().target_client_id) == 0) {
-            full_client_id = pending_messages_.front().target_client_id;
-            worker_full = true;
+          const size_t taken = pending_messages_.size();
+          inbox_swap_.swap(pending_messages_);
+          note_inbox_removed(taken);
+          has_new_messages_.store(false);
+        }
+      }
+      const int64_t now_ms = steady_ms_now();
+      for (size_t i = 0; i < inbox_swap_.size(); ++i) {
+        PendingMessage incoming = std::move(inbox_swap_[i]);
+        const std::string key = from_mqtt_string(incoming.target_client_id);
+        ClientBacklog& backlog = backlogs_[key];
+        backlog.messages.push_back(std::move(incoming));
+        ++backlog_messages_;
+        if (!backlog.ready && !backlog.worker_blocked &&
+            backlog.in_worker < kMaxInWorkerPerClient) {
+          ready_clients_.push_back(key);
+          backlog.ready = true;
+        }
+      }
+      inbox_swap_.clear();
+
+      int dispatched_count = 0;
+      while (dispatched_count < max_process_count && !ready_clients_.empty()) {
+        const std::string key = ready_clients_.front();
+        ready_clients_.pop_front();
+        std::unordered_map<std::string, ClientBacklog>::iterator found = backlogs_.find(key);
+        if (found == backlogs_.end()) {
+          continue;
+        }
+        ClientBacklog& backlog = found->second;
+        backlog.ready = false;
+        const uint32_t room = backlog.in_worker >= kMaxInWorkerPerClient
+                                  ? 0
+                                  : kMaxInWorkerPerClient - backlog.in_worker;
+        uint32_t burst = kDispatchBurstPerClient;
+        if (backlog.messages.size() < burst) {
+          burst = static_cast<uint32_t>(backlog.messages.size());
+        }
+        if (room < burst) {
+          burst = room;
+        }
+        bool blocked = false;
+        uint32_t sent = 0;
+        while (sent < burst && !backlog.messages.empty() && !blocked) {
+          PendingMessage& message = backlog.messages.front();
+          const bool qos0_stale = message.content.is_valid() && message.get_qos() == 0 &&
+                                  (now_ms - steady_ms_at(message.enqueue_time)) > kQos0FreshnessMs;
+          if (worker_pool_->free_capacity_for(message.target_client_id) == 0) {
+            const size_t worker_id = worker_pool_->worker_index_for(message.target_client_id);
+            if (!backlog.worker_blocked && worker_id < blocked_by_worker_.size()) {
+              blocked_by_worker_[worker_id].push_back(key);
+              backlog.worker_blocked = true;
+            }
+            log_dispatch_deferred(message.target_client_id);
+            blocked = true;
+          } else if (qos0_stale) {
+            protocol_counters_.publish_target_rejects.fetch_add(1, std::memory_order_relaxed);
+            backlog.messages.pop_front();
+            if (backlog_messages_ > 0) {
+              --backlog_messages_;
+            }
           } else {
-            message = std::move(pending_messages_.front());
-            pending_messages_.pop_front();
-            note_inbox_removed(1);
-            has_message = true;
-            if (pending_messages_.empty()) {
-              has_new_messages_.store(false);
+            WorkerSendTask task(message);
+            const int submit_result = worker_pool_->submit_task(task);
+            if (submit_result == MQ_SUCCESS) {
+              message.queue_token.reset();
+              backlog.messages.pop_front();
+              if (backlog_messages_ > 0) {
+                --backlog_messages_;
+              }
+              ++backlog.in_worker;
+              ++dispatched_count;
+              ++sent;
+              task.queue_token.reset();
+            } else if (submit_result == MQ_ERR_TIMEOUT_V2) {
+              task.queue_token.reset();
+              const size_t worker_id = worker_pool_->worker_index_for(message.target_client_id);
+              if (!backlog.worker_blocked && worker_id < blocked_by_worker_.size()) {
+                blocked_by_worker_[worker_id].push_back(key);
+                backlog.worker_blocked = true;
+              }
+              log_dispatch_fail(message.target_client_id);
+              blocked = true;
+            } else {
+              task.queue_token.reset();
+              log_dispatch_fail(message.target_client_id);
+              backlog.messages.pop_front();
+              if (backlog_messages_ > 0) {
+                --backlog_messages_;
+              }
             }
           }
         }
-      }
-
-      if (worker_full) {
-        log_dispatch_deferred(full_client_id);
-        break;
-      }
-      if (!has_message) {
-        break;
-      }
-
-      WorkerSendTask task(message);
-
-      int submit_result = worker_pool_->submit_task(task);
-      if (submit_result == MQ_SUCCESS) {
-        dispatched_count++;
-        LOG_DEBUG("Message dispatched to worker pool for client: {}",
-                  from_mqtt_string(message.target_client_id));
-      } else {
-        log_dispatch_fail(message.target_client_id);
-        {
-          std::lock_guard<std::mutex> lock(queue_mutex_);
-          pending_messages_.push_front(std::move(message));
-          has_new_messages_.store(true);
-          note_inbox_added(1);
+        if (!backlog.messages.empty() && !backlog.worker_blocked &&
+            backlog.in_worker < kMaxInWorkerPerClient) {
+          ready_clients_.push_back(key);
+          backlog.ready = true;
+        } else if (backlog.messages.empty() && backlog.in_worker == 0) {
+          backlogs_.erase(found);
         }
-        break;
       }
+      if (dispatched_count > 0) {
+        LOG_DEBUG("Dispatched {} messages to worker pool in thread", dispatched_count);
+      }
+      ret = dispatched_count;
     }
-    if (dispatched_count > 0) {
-      LOG_DEBUG("Dispatched {} messages to worker pool in thread", dispatched_count);
-    }
-    ret = dispatched_count;
   }
   return ret;
 }
@@ -1198,6 +1407,7 @@ ThreadLocalSessionManager* GlobalSessionManager::register_thread_manager(std::th
                   std::hash<std::thread::id>{}(thread_id));
         ret = nullptr;
       } else {
+        manager_ptr->set_queue_limits(session_cap_, thread_cap_);
         thread_managers_[thread_id] = std::move(manager);
         thread_manager_array_.push_back(manager_ptr);
         claim_retained_seed(manager_ptr->protocol_counters());
@@ -1345,6 +1555,56 @@ void GlobalSessionManager::set_retain_config(const RetainConfig& config)
   retain_config_ = config;
   if (retain_config_.max_payload_bytes == 0) {
     retain_config_.max_payload_bytes = 1024 * 1024;
+  }
+}
+
+void GlobalSessionManager::apply_queue_limits_locked()
+{
+  for (size_t i = 0; i < thread_manager_array_.size(); ++i) {
+    if (thread_manager_array_[i] != NULL) {
+      thread_manager_array_[i]->set_queue_limits(session_cap_, thread_cap_);
+    }
+  }
+}
+
+void GlobalSessionManager::set_queue_config(uint32_t max_per_session, uint32_t max_per_thread,
+                                            int wait_ms)
+{
+  uint32_t session_cap = max_per_session < 1 ? 1 : max_per_session;
+  const size_t retain_floor = retain_config_.max_deliver_per_subscribe;
+  if (retain_floor > session_cap) {
+    LOG_WARN(
+        "mqtt.max_queued_messages_per_session ({}) is below retain.max_deliver_per_subscribe ({}); "
+        "using the latter",
+        session_cap, retain_floor);
+    session_cap = retain_floor > 0xffffffffu ? 0xffffffffu : static_cast<uint32_t>(retain_floor);
+  }
+  uint32_t thread_cap = max_per_thread < session_cap ? session_cap : max_per_thread;
+  int wait = wait_ms;
+  if (wait < 0) {
+    wait = 0;
+  } else if (wait > 5000) {
+    wait = 5000;
+  }
+  session_cap_ = session_cap;
+  thread_cap_ = thread_cap;
+  session_high_ = session_cap_ * 3 / 4;
+  session_low_ = session_cap_ / 4;
+  backpressure_wait_ms_ = wait;
+  WriteLockGuard lock(managers_mutex_);
+  apply_queue_limits_locked();
+}
+
+void GlobalSessionManager::note_publish_backpressure(uint64_t waits, uint64_t wait_ms)
+{
+  ProtocolCounters* counters = current_thread_counters();
+  if (counters != NULL) {
+    if (waits != 0) {
+      counters->publish_backpressure_waits.fetch_add(waits, std::memory_order_relaxed);
+    }
+    if (wait_ms != 0) {
+      counters->publish_backpressure_wait_ms.fetch_add(wait_ms, std::memory_order_relaxed);
+    }
   }
 }
 
@@ -1696,6 +1956,16 @@ void GlobalSessionManager::collect_protocol_counters(ProtocolCounterSnapshot& ou
   for (const ProtocolCounters* block : blocks) {
     out.add(*block);
   }
+  uint64_t queued = 0;
+  {
+    ReadLockGuard lock(managers_mutex_);
+    for (ThreadLocalSessionManager* manager : thread_manager_array_) {
+      if (manager != NULL) {
+        queued += manager->queued_total();
+      }
+    }
+  }
+  out.queued_messages = queued;
   const int64_t messages = retained_gauge_messages_.load(std::memory_order_relaxed);
   const int64_t bytes = retained_gauge_bytes_.load(std::memory_order_relaxed);
   out.retained_messages = messages > 0 ? static_cast<uint64_t>(messages) : 0;
@@ -1769,7 +2039,7 @@ int GlobalSessionManager::register_session(const MQTTString& client_id,
       } else {
         client_reservations_[client_id_str] = gate;
         auto found = client_to_manager_.find(client_id_str);
-        existing = found == client_to_manager_.end() ? nullptr : found->second;
+        existing = found == client_to_manager_.end() ? nullptr : found->second.manager;
       }
     }
     if (!blocker) {
@@ -1851,7 +2121,11 @@ int GlobalSessionManager::register_session(const MQTTString& client_id,
     WriteLockGuard lock(client_index_mutex_);
     auto reserved = client_reservations_.find(client_id_str);
     if (reserved != client_reservations_.end() && reserved->second == gate) {
-      client_to_manager_[client_id_str] = thread_manager;
+      ClientRoute route;
+      route.manager = thread_manager;
+      route.budget.reset(new SessionQueueBudget());
+      handler->set_queue_budget(route.budget);
+      client_to_manager_[client_id_str] = route;
       client_reservations_.erase(reserved);
       held = false;
     }
@@ -1903,14 +2177,45 @@ ThreadLocalSessionManager* GlobalSessionManager::fast_find_client_manager(
 
   auto it = client_to_manager_.find(client_id_str);
 
-  return (it != client_to_manager_.end()) ? it->second : nullptr;
+  return (it != client_to_manager_.end()) ? it->second.manager : nullptr;
+}
+
+int GlobalSessionManager::find_client_route(const MQTTString& client_id, ClientRoute& route)
+{
+  int ret = MQ_SUCCESS;
+  route = ClientRoute();
+  ReadLockGuard lock(client_index_mutex_);
+  std::unordered_map<std::string, ClientRoute>::const_iterator found =
+      client_to_manager_.find(from_mqtt_string(client_id));
+  if (found != client_to_manager_.end()) {
+    route = found->second;
+  }
+  return ret;
+}
+
+int GlobalSessionManager::resolve_client_routes(const std::vector<MQTTString>& client_ids,
+                                                std::vector<ClientRoute>& routes)
+{
+  int ret = MQ_SUCCESS;
+  routes.clear();
+  routes.resize(client_ids.size());
+  ReadLockGuard lock(client_index_mutex_);
+  for (size_t i = 0; i < client_ids.size(); ++i) {
+    std::unordered_map<std::string, ClientRoute>::const_iterator found =
+        client_to_manager_.find(from_mqtt_string(client_ids[i]));
+    if (found != client_to_manager_.end()) {
+      routes[i] = found->second;
+    }
+  }
+  return ret;
 }
 
 void GlobalSessionManager::update_client_index(const std::string& client_id,
                                                ThreadLocalSessionManager* manager)
 {
   WriteLockGuard lock(client_index_mutex_);
-  client_to_manager_[client_id] = manager;
+  ClientRoute& route = client_to_manager_[client_id];
+  route.manager = manager;
 }
 
 void GlobalSessionManager::remove_client_index(const std::string& client_id)
@@ -1918,7 +2223,7 @@ void GlobalSessionManager::remove_client_index(const std::string& client_id)
   auto* local = get_thread_manager();
   WriteLockGuard lock(client_index_mutex_);
   auto found = client_to_manager_.find(client_id);
-  if (found != client_to_manager_.end() && found->second == local)
+  if (found != client_to_manager_.end() && found->second.manager == local)
     client_to_manager_.erase(found);
 }
 
@@ -1926,17 +2231,20 @@ int GlobalSessionManager::forward_publish(const MQTTString& target_client_id,
                                           const PublishPacket& packet,
                                           const MQTTString& sender_client_id)
 {
-  int ret = 0;
-  ThreadLocalSessionManager* thread_manager = find_client_manager(target_client_id);
-  if (!thread_manager) {
+  int ret = MQ_SUCCESS;
+  ClientRoute route;
+  find_client_route(target_client_id, route);
+  if (route.manager == NULL) {
     LOG_WARN("Target client not found: {}", from_mqtt_string(target_client_id));
     ret = MQ_ERR_NOT_FOUND_V2;
   } else {
-    // 将消息加入目标线程的队列
     PendingMessage message(packet, target_client_id, sender_client_id);
-    thread_manager->enqueue_message(message);
-    LOG_DEBUG("Message forwarded to client: {}", from_mqtt_string(target_client_id));
-    ret = MQ_SUCCESS;
+    message.budget = route.budget;
+    if (MQ_FAIL(route.manager->enqueue_message(message))) {
+      ret = MQ_ERR_QUEUE_FULL;
+    } else {
+      LOG_DEBUG("Message forwarded to client: {}", from_mqtt_string(target_client_id));
+    }
   }
   return ret;
 }
@@ -1944,23 +2252,24 @@ int GlobalSessionManager::forward_publish(const MQTTString& target_client_id,
 int GlobalSessionManager::forward_publish_shared(const MQTTString& target_client_id,
                                                  const SharedMessageContentPtr& content)
 {
+  int ret = MQ_SUCCESS;
   if (!content.is_valid()) {
     LOG_ERROR("Cannot forward invalid shared message content");
-    return MQ_ERR_PARAM_V2;
+    ret = MQ_ERR_PARAM_V2;
+  } else {
+    ClientRoute route;
+    find_client_route(target_client_id, route);
+    if (route.manager == NULL) {
+      LOG_WARN("Target client not found: {}", from_mqtt_string(target_client_id));
+      ret = MQ_ERR_NOT_FOUND_V2;
+    } else if (MQ_FAIL(route.manager->enqueue_shared_message(content, target_client_id,
+                                                             route.budget))) {
+      ret = MQ_ERR_QUEUE_FULL;
+    } else {
+      LOG_DEBUG("Shared message forwarded to client: {}", from_mqtt_string(target_client_id));
+    }
   }
-
-  ThreadLocalSessionManager* thread_manager = find_client_manager(target_client_id);
-  if (!thread_manager) {
-    LOG_WARN("Target client not found: {}", from_mqtt_string(target_client_id));
-    return MQ_ERR_NOT_FOUND_V2;
-  }
-
-  // 使用共享内容加入目标线程的队列
-  const int ret = thread_manager->enqueue_shared_message(content, target_client_id);
-  if (ret != MQ_SUCCESS) return ret;
-
-  LOG_DEBUG("Shared message forwarded to client: {}", from_mqtt_string(target_client_id));
-  return MQ_SUCCESS;
+  return ret;
 }
 
 SharedMessageContentPtr GlobalSessionManager::get_or_create_shared_content(
@@ -1984,24 +2293,34 @@ int GlobalSessionManager::batch_forward_publish(const std::vector<MQTTString>& t
   } else if (target_client_ids.empty()) {
     ret = 0;
   } else {
-    // 将客户端按线程分组
-    std::unordered_map<ThreadLocalSessionManager*, std::vector<MQTTString>> manager_groups;
-    for (const MQTTString& client_id : target_client_ids) {
-      ThreadLocalSessionManager* thread_manager = find_client_manager(client_id);
-      if (thread_manager) {
-        manager_groups[thread_manager].push_back(client_id);
+    struct RoutedGroup
+    {
+      std::vector<MQTTString> ids;
+      std::vector<std::shared_ptr<SessionQueueBudget>> budgets;
+    };
+    std::unordered_map<ThreadLocalSessionManager*, RoutedGroup> manager_groups;
+    std::vector<MQTTString> lookup_ids = target_client_ids;
+    std::vector<ClientRoute> routes;
+    resolve_client_routes(lookup_ids, routes);
+    for (size_t i = 0; i < target_client_ids.size(); ++i) {
+      if (routes[i].manager != NULL) {
+        RoutedGroup& group = manager_groups[routes[i].manager];
+        group.ids.push_back(target_client_ids[i]);
+        group.budgets.push_back(routes[i].budget);
       } else {
-        LOG_WARN("Target client not found: {}", from_mqtt_string(client_id));
+        LOG_WARN("Target client not found: {}", from_mqtt_string(target_client_ids[i]));
       }
     }
     int forwarded_count = 0;
-    // 批量转发到每个线程
-    for (const auto& group : manager_groups) {
-      ThreadLocalSessionManager* manager = group.first;
-      const std::vector<MQTTString>& client_ids = group.second;
-
-      manager->enqueue_shared_messages(content, client_ids);
-      forwarded_count += client_ids.size();
+    for (std::unordered_map<ThreadLocalSessionManager*, RoutedGroup>::iterator group =
+             manager_groups.begin();
+         group != manager_groups.end(); ++group) {
+      uint32_t rejected = 0;
+      const int accepted = group->first->enqueue_shared_messages(content, group->second.ids,
+                                                                 group->second.budgets, rejected);
+      if (accepted > 0) {
+        forwarded_count += accepted;
+      }
     }
     LOG_DEBUG("Batch forwarded shared message to {} clients across {} threads", forwarded_count,
               manager_groups.size());
@@ -2289,12 +2608,24 @@ int GlobalSessionManager::plan_live_targets(const MQTTString& topic, const std::
   return ret;
 }
 
+void GlobalSessionManager::await_target_drain(const ClientRoute& route, int64_t deadline_ms)
+{
+  // 只在发布者读协程里调用，不持有 client_index / sessions / RetainReplayGuard。
+  int64_t now_ms = steady_ms_now();
+  while (route.budget && route.budget->queued.load(std::memory_order_relaxed) > session_low_ &&
+         !budget_is_stalled(*route.budget, now_ms, session_low_) && now_ms < deadline_ms) {
+    (void)runtime::current_runtime().wait(-1, 0, 1);
+    now_ms = steady_ms_now();
+  }
+}
+
 int GlobalSessionManager::fanout_live_targets(const MQTTString& topic, const PublishPacket& packet,
                                               const MQTTString& sender_client_id,
                                               const std::vector<std::string>& persisted_targets,
                                               size_t persisted_count,
                                               const std::vector<PlannedDelivery>& planned,
-                                              int& forwarded_count, FanoutResult& fanout)
+                                              int& forwarded_count, FanoutResult& fanout,
+                                              int backpressure_wait_ms)
 {
   int ret = MQ_SUCCESS;
   forwarded_count = int(persisted_count);
@@ -2307,6 +2638,10 @@ int GlobalSessionManager::fanout_live_targets(const MQTTString& topic, const Pub
         packet.topic_name, packet.payload, packet.qos, packet.retain, packet.dup,
         packet.properties, sender_client_id, global_allocator_));
     std::unordered_map<uint8_t, SharedMessageContentPtr> shaped;
+    std::vector<MQTTString> live_ids;
+    std::vector<SharedMessageContentPtr> live_outbound;
+    live_ids.reserve(planned.size());
+    live_outbound.reserve(planned.size());
     for (const PlannedDelivery& delivery : planned) {
       if (persisted_target_contains(persisted_targets, delivery.client_id)) {
         continue;
@@ -2315,7 +2650,7 @@ int GlobalSessionManager::fanout_live_targets(const MQTTString& topic, const Pub
       SharedMessageContentPtr outbound = content;
       if (delivery.qos != packet.qos || delivery.retain != packet.retain) {
         const uint8_t key = static_cast<uint8_t>((delivery.qos << 1) | (delivery.retain ? 1 : 0));
-        auto found = shaped.find(key);
+        std::unordered_map<uint8_t, SharedMessageContentPtr>::iterator found = shaped.find(key);
         if (found == shaped.end()) {
           // 降级或改写后的投递是一条新报文，不能沿用入站重传的 DUP。
           outbound = SharedMessageContentPtr(new SharedMessageContent(
@@ -2326,16 +2661,51 @@ int GlobalSessionManager::fanout_live_targets(const MQTTString& topic, const Pub
           outbound = found->second;
         }
       }
-      const int one = forward_publish_shared(delivery.client_id, outbound);
-      if (one == MQ_SUCCESS) {
-        ++forwarded_count;
-        ++fanout.accepted;
-      } else if (one == MQ_ERR_QUEUE_FULL) {
-        ++fanout.rejected_quota;
-        note_publish_target_rejects(1);
-      } else if (one == MQ_ERR_NOT_FOUND_V2) {
+      live_ids.push_back(delivery.client_id);
+      live_outbound.push_back(outbound);
+    }
+    std::vector<ClientRoute> routes;
+    resolve_client_routes(live_ids, routes);
+    const int effective_wait = packet.retain ? 0 : backpressure_wait_ms;
+    const int64_t begin_ms = steady_ms_now();
+    const int64_t deadline_ms =
+        effective_wait > 0 ? begin_ms + static_cast<int64_t>(effective_wait) : begin_ms;
+    bool counted_wait = false;
+    int64_t waited_ms = 0;
+    const std::string sender = from_mqtt_string(sender_client_id);
+    for (size_t i = 0; i < live_ids.size(); ++i) {
+      const ClientRoute& route = routes[i];
+      if (route.manager == NULL) {
         ++fanout.unavailable;
+      } else {
+        const int64_t now_ms = steady_ms_now();
+        const bool self_target = from_mqtt_string(live_ids[i]) == sender;
+        const bool high =
+            route.budget && route.budget->queued.load(std::memory_order_relaxed) >= session_high_;
+        const bool stalled = route.budget && budget_is_stalled(*route.budget, now_ms, session_low_);
+        if (effective_wait > 0 && high && !self_target && !stalled && now_ms < deadline_ms) {
+          const int64_t before_ms = steady_ms_now();
+          await_target_drain(route, deadline_ms);
+          const int64_t after_ms = steady_ms_now();
+          counted_wait = true;
+          if (after_ms > before_ms) {
+            waited_ms += after_ms - before_ms;
+          }
+        }
+        const int one =
+            route.manager->enqueue_shared_message(live_outbound[i], live_ids[i], route.budget);
+        if (one == MQ_SUCCESS) {
+          ++forwarded_count;
+          ++fanout.accepted;
+        } else if (one == MQ_ERR_QUEUE_FULL) {
+          ++fanout.rejected_quota;
+        } else if (one == MQ_ERR_NOT_FOUND_V2) {
+          ++fanout.unavailable;
+        }
       }
+    }
+    if (counted_wait) {
+      note_publish_backpressure(1, waited_ms > 0 ? static_cast<uint64_t>(waited_ms) : 0);
     }
   } catch (const std::bad_alloc&) {
     LOG_WARN("Insufficient memory while queuing PUBLISH fanout");
@@ -2359,7 +2729,7 @@ int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
 int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
                                                    const PublishPacket& packet,
                                                    const MQTTString& sender_client_id,
-                                                   FanoutResult& fanout)
+                                                   FanoutResult& fanout, int backpressure_wait_ms)
 {
   // 入站别名必须在调用前解析，主题已替换，topic_alias 已清零。
   // 这里继续拒绝未解析的别名，避免空主题或别名进入日志和转发。
@@ -2392,7 +2762,8 @@ int GlobalSessionManager::forward_publish_by_topic(const MQTTString& topic,
     } else if (planned.empty()) {
       ret = int(persisted_count);
     } else if (MQ_FAIL(fanout_live_targets(topic, packet, sender_client_id, persisted_targets,
-                                           persisted_count, planned, forwarded_count, fanout))) {
+                                           persisted_count, planned, forwarded_count, fanout,
+                                           backpressure_wait_ms))) {
     } else {
       ret = forwarded_count;
     }
@@ -2543,8 +2914,10 @@ int GlobalSessionManager::cleanup_all_invalid_sessions()
     auto it = client_to_manager_.begin();
     while (it != client_to_manager_.end()) {
       // 检查对应的handler是否有效
+      ThreadLocalSessionManager* manager = it->second.manager;
       SafeHandlerRef safe_handler =
-          it->second->get_safe_handler(to_mqtt_string(it->first, nullptr));
+          manager == NULL ? SafeHandlerRef()
+                          : manager->get_safe_handler(to_mqtt_string(it->first, nullptr));
       if (!safe_handler.is_valid()) {
         it = client_to_manager_.erase(it);
       } else {
@@ -3257,11 +3630,12 @@ int GlobalSessionManager::forward_publish_via_router(const MQTTString& topic, co
 int GlobalSessionManager::forward_publish_via_router(const MQTTString& topic,
                                                      const PublishPacket& packet,
                                                      const MQTTString& sender_client_id,
-                                                     FanoutResult& fanout)
+                                                     FanoutResult& fanout, int backpressure_wait_ms)
 {
   int ret = MQ_SUCCESS;
   int delivered_count = 0;
-  ret = forward_publish_cluster(topic, packet, sender_client_id, delivered_count, fanout);
+  ret = forward_publish_cluster(topic, packet, sender_client_id, delivered_count, fanout,
+                                backpressure_wait_ms);
   return ret;
 }
 
@@ -3286,7 +3660,8 @@ int GlobalSessionManager::forward_publish_cluster(const MQTTString& topic,
 int GlobalSessionManager::forward_publish_cluster(const MQTTString& topic,
                                                   const PublishPacket& packet,
                                                   const MQTTString& sender_client_id,
-                                                  int& delivered_count, FanoutResult& fanout)
+                                                  int& delivered_count, FanoutResult& fanout,
+                                                  int backpressure_wait_ms)
 {
   int ret = MQ_SUCCESS;
   MQTTRouterRpcClient::RoutePublishRequest request(global_allocator_);
@@ -3295,7 +3670,8 @@ int GlobalSessionManager::forward_publish_cluster(const MQTTString& topic,
   bool router_enabled = false;
   bool strict_cluster_mode = false;
 
-  delivered_count = forward_publish_by_topic(topic, packet, sender_client_id, fanout);
+  delivered_count =
+      forward_publish_by_topic(topic, packet, sender_client_id, fanout, backpressure_wait_ms);
   router_enabled = (router_client_.get() != NULL);
   strict_cluster_mode = cluster_config_.cluster_enabled;
   if (!router_enabled) {

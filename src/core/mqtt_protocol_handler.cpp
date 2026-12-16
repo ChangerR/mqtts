@@ -121,6 +121,7 @@ MQTTProtocolHandler::MQTTProtocolHandler(MQTTAllocator* allocator)
       write_lock_acquired_(false),
       write_lock_condition_(),
       session_manager_(nullptr),
+      queue_budget_(),
       auth_manager_(nullptr),
       current_user_info_(nullptr),
       current_auth_context_(nullptr),
@@ -1477,8 +1478,9 @@ int MQTTProtocolHandler::handle_publish(PublishPacket* packet)
     ReasonCode ack_reason = ReasonCode::Success;
     if (session_manager_) {
       FanoutResult fanout;
-      int forward_ret = session_manager_->forward_publish_via_router(packet->topic_name, *packet,
-                                                                     client_id_, fanout);
+      int forward_ret = session_manager_->forward_publish_via_router(
+          packet->topic_name, *packet, client_id_, fanout,
+          effective_limits().publish_backpressure_max_wait_ms);
       if (forward_ret >= 0) {
         LOG_DEBUG("Successfully forwarded PUBLISH message to {} subscribers for topic: {}",
                   forward_ret, from_mqtt_string(packet->topic_name));
@@ -2035,6 +2037,12 @@ int MQTTProtocolHandler::send_parts_with_lock(const uint8_t* head, size_t head_s
       // 成功获取锁，执行发送操作
       const int result = socket_->send_parts(head, static_cast<int>(head_size), body,
                                              static_cast<int>(body_size));
+      if (socket_->take_send_blocked() && queue_budget_) {
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count();
+        queue_budget_->last_stall_ms.store(now_ms, std::memory_order_release);
+      }
 
       // 释放锁并通知等待的协程
       write_lock_acquired_.store(false);

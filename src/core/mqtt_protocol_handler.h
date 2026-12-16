@@ -11,20 +11,21 @@
 #include "mqtt_allocator.h"
 #include "mqtt_auth_interface.h"
 #include "mqtt_buffer.h"
+#include "mqtt_config.h"
+#include "mqtt_connection_watch.h"
 #include "mqtt_coroutine_utils.h"
 #include "mqtt_define.h"
 #include "mqtt_durable_store.h"
+#include "mqtt_flow_control.h"
+#include "mqtt_message_queue.h"
 #include "mqtt_packet.h"
 #include "mqtt_parser.h"
 #include "mqtt_runtime.h"
-#include "mqtt_config.h"
-#include "mqtt_connection_watch.h"
-#include "mqtt_flow_control.h"
+#include "mqtt_socket.h"
+#include "mqtt_stl_allocator.h"
+#include "mqtt_takeover.h"
 #include "mqtt_topic_alias.h"
 #include "mqtt_will.h"
-#include "mqtt_socket.h"
-#include "mqtt_takeover.h"
-#include "mqtt_stl_allocator.h"
 
 namespace mqtt {
 
@@ -94,6 +95,11 @@ class MQTTProtocolHandler
   }
   const ProtocolLimits& effective_limits() const;
   bool is_mqtt3x_allowed() const { return allow_mqtt3x_; }
+
+  void set_queue_budget(const std::shared_ptr<SessionQueueBudget>& budget)
+  {
+    queue_budget_ = budget;
+  }
 
   void set_connection_established(std::chrono::steady_clock::time_point when)
   {
@@ -275,6 +281,7 @@ class MQTTProtocolHandler
 
   // Session manager
   GlobalSessionManager* session_manager_;
+  std::shared_ptr<SessionQueueBudget> queue_budget_;
 
   // Authentication manager
   auth::AuthManager* auth_manager_;

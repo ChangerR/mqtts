@@ -124,15 +124,18 @@ class ThreadLocalSessionManager
    */
   int enqueue_shared_message(const SharedMessageContentPtr& content,
                              const MQTTString& target_client_id);
+  int enqueue_shared_message(const SharedMessageContentPtr& content,
+                             const MQTTString& target_client_id,
+                             const std::shared_ptr<SessionQueueBudget>& budget);
 
   /**
-   * @brief 批量将共享消息内容加入待发送队列（批量优化版本）
-   * @param content 共享消息内容
-   * @param target_client_ids 目标客户端ID列表
-   * @return MQ_SUCCESS成功，其他值失败
+   * @brief 批量将共享消息内容加入待发送队列。逐条准入，返回成功入队数。
+   * rejected 是因配额拒绝的条数。内容非法时返回负错误码。
    */
   int enqueue_shared_messages(const SharedMessageContentPtr& content,
-                              const std::vector<MQTTString>& target_client_ids);
+                              const std::vector<MQTTString>& target_client_ids,
+                              const std::vector<std::shared_ptr<SessionQueueBudget>>& budgets,
+                              uint32_t& rejected);
 
   /**
    * @brief 处理待发送队列中的消息（协程友好的阻塞等待）
@@ -170,7 +173,11 @@ class ThreadLocalSessionManager
   void wake_dispatcher_from_eventloop();
   // 仅属主线程。worker 减少 pending_count 之后调用。
   void on_worker_capacity_freed();
+  // 仅属主线程。任务离开 worker 队列（送达、失败、过期）后调用，取代 on_worker_capacity_freed。
+  void on_send_task_done(size_t worker_id, WorkerSendTask& task);
   bool has_inbox_work() const { return inbox_count_.load(std::memory_order_acquire) != 0; }
+  size_t queued_total() const { return queued_total_.load(std::memory_order_relaxed); }
+  void set_queue_limits(uint32_t session_cap, uint32_t thread_cap);
 
   /**
    * @brief 等待新消息到达（协程友好的阻塞等待）
@@ -275,6 +282,27 @@ class ThreadLocalSessionManager
   std::atomic<size_t> inbox_count_;
   // 仅属主线程访问。上一轮 worker 满、没有进展，等容量释放，不自唤醒。
   bool dispatch_blocked_;
+  // 跨线程共享。已准入、尚未 release 的消息数。只用于限流，relaxed 即可。
+  std::atomic<size_t> queued_total_;
+  // 仅属主线程读取。会话上限与线程上限。
+  uint32_t session_cap_;
+  uint32_t thread_cap_;
+
+  // 仅属主线程访问。按客户端拆开的待分发积压，避免一个慢客户端堵住同线程其他人。
+  struct ClientBacklog
+  {
+    std::deque<PendingMessage> messages;
+    uint32_t in_worker;
+    bool ready;
+    bool worker_blocked;
+    ClientBacklog() : in_worker(0), ready(false), worker_blocked(false) {}
+  };
+  std::unordered_map<std::string, ClientBacklog> backlogs_;
+  std::deque<std::string> ready_clients_;
+  std::vector<std::vector<std::string>> blocked_by_worker_;
+  std::deque<PendingMessage> inbox_swap_;
+  // 仅属主线程。backlogs_ 里尚未提交给 worker 的消息数。
+  size_t backlog_messages_;
 
   bool is_handler_valid(MQTTProtocolHandler* handler) const;
   int safe_remove_session(const std::string& client_id, SessionInfo* info);
@@ -288,6 +316,18 @@ class ThreadLocalSessionManager
   // 调用方持有 queue_mutex_。
   void note_inbox_added(size_t count);
   void note_inbox_removed(size_t count);
+  int admit_queued(const std::shared_ptr<SessionQueueBudget>& budget,
+                   std::shared_ptr<QueueToken>& token);
+  void note_queue_released(const std::shared_ptr<SessionQueueBudget>& budget);
+  static void destroy_queue_token(QueueToken* token);
+  void release_messages(std::deque<PendingMessage>& messages);
+};
+
+struct ClientRoute
+{
+  ThreadLocalSessionManager* manager;
+  std::shared_ptr<SessionQueueBudget> budget;
+  ClientRoute() : manager(NULL) {}
 };
 
 struct FanoutResult
@@ -318,6 +358,10 @@ class GlobalSessionManager
   void set_implicit_no_local(bool enabled) { implicit_no_local_ = enabled; }
   bool implicit_no_local() const { return implicit_no_local_; }
   void set_retain_config(const RetainConfig& config);
+  // session 上限不低于 retain.max_deliver_per_subscribe。wait_ms 为 0 表示只做配额、不等待。
+  void set_queue_config(uint32_t max_per_session, uint32_t max_per_thread, int wait_ms);
+  uint32_t session_queue_cap() const { return session_cap_; }
+  int backpressure_wait_ms() const { return backpressure_wait_ms_; }
   // false 时不把磁盘上的保留消息装进内存，也不在 SUBSCRIBE 时下发。
   void set_retain_available(bool enabled) { retain_available_ = enabled; }
   DurableStore* durable_store() const { return durable_store_.get(); }
@@ -372,6 +416,10 @@ class GlobalSessionManager
    * @brief 快速查找客户端所在的线程管理器（无锁读取）
    */
   ThreadLocalSessionManager* find_client_manager(const MQTTString& client_id);
+  int find_client_route(const MQTTString& client_id, ClientRoute& route);
+  // 一次读锁解析整批目标，routes 与 client_ids 一一对应。找不到时 manager 为 NULL。
+  int resolve_client_routes(const std::vector<MQTTString>& client_ids,
+                            std::vector<ClientRoute>& routes);
 
   /**
    * @brief 转发PUBLISH消息到指定客户端（高频调用，无锁）
@@ -391,7 +439,8 @@ class GlobalSessionManager
   int forward_publish_by_topic(const MQTTString& topic, const PublishPacket& packet,
                                const MQTTString& sender_client_id);
   int forward_publish_by_topic(const MQTTString& topic, const PublishPacket& packet,
-                               const MQTTString& sender_client_id, FanoutResult& result);
+                               const MQTTString& sender_client_id, FanoutResult& result,
+                               int backpressure_wait_ms = 0);
 
   /**
    * @brief 转发PUBLISH消息到订阅指定主题的所有客户端（使用共享内容，内存优化版本）
@@ -536,6 +585,7 @@ class GlobalSessionManager
   void note_publish_quota_nack();
   void note_publish_quota_acked_v3();
   void note_publish_target_rejects(uint64_t count);
+  void note_publish_backpressure(uint64_t waits, uint64_t wait_ms);
   void collect_protocol_counters(ProtocolCounterSnapshot& out) const;
 
   // 只保护内存里的“订阅可见”和“保留快照”。不得跨过 socket 写、fsync 或 RPC。
@@ -730,14 +780,15 @@ class GlobalSessionManager
   int forward_publish_via_router(const MQTTString& topic, const PublishPacket& packet,
                                 const MQTTString& sender_client_id);
   int forward_publish_via_router(const MQTTString& topic, const PublishPacket& packet,
-                                 const MQTTString& sender_client_id, FanoutResult& result);
+                                 const MQTTString& sender_client_id, FanoutResult& result,
+                                 int backpressure_wait_ms = 0);
   int forward_publish_cluster(const MQTTString& topic,
                               const PublishPacket& packet,
                               const MQTTString& sender_client_id,
                               int& delivered_count);
   int forward_publish_cluster(const MQTTString& topic, const PublishPacket& packet,
                               const MQTTString& sender_client_id, int& delivered_count,
-                              FanoutResult& result);
+                              FanoutResult& result, int backpressure_wait_ms = 0);
 
   /**
    * @brief 检查路由器是否可用
@@ -750,6 +801,11 @@ class GlobalSessionManager
   bool implicit_no_local_ = false;
   RetainConfig retain_config_;
   bool retain_available_ = true;
+  uint32_t session_cap_ = 2000;
+  uint32_t thread_cap_ = 100000;
+  uint32_t session_high_ = 1500;
+  uint32_t session_low_ = 500;
+  int backpressure_wait_ms_ = 100;
   std::atomic<int64_t> retained_gauge_messages_{0};
   std::atomic<int64_t> retained_gauge_bytes_{0};
   std::unique_ptr<RetainStore> retain_store_;
@@ -773,8 +829,7 @@ class GlobalSessionManager
 
   // 客户端索引（高频读写，使用读写锁优化）
   mutable RWMutex client_index_mutex_;  // 读写锁
-  std::unordered_map<std::string, ThreadLocalSessionManager*>
-      client_to_manager_;  // 直接存储管理器指针
+  std::unordered_map<std::string, ClientRoute> client_to_manager_;
   // 从查找到安装完成之前占住 Client ID，避免并发接管看到旧主人或空位后再注册一份。
   std::unordered_map<std::string, std::shared_ptr<SessionTakeoverGate>> client_reservations_;
 
@@ -858,7 +913,9 @@ class GlobalSessionManager
                           const MQTTString& sender_client_id,
                           const std::vector<std::string>& persisted_targets, size_t persisted_count,
                           const std::vector<PlannedDelivery>& planned, int& forwarded_count,
-                          FanoutResult& result);
+                          FanoutResult& result, int backpressure_wait_ms);
+  void await_target_drain(const ClientRoute& route, int64_t deadline_ms);
+  void apply_queue_limits_locked();
 };
 
 // 单例访问

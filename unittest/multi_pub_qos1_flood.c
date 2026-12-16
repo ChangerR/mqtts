@@ -19,6 +19,8 @@ struct pub {
   volatile int inflight;
   volatile int stop;
   volatile unsigned long acked;
+  volatile unsigned long acked_ok;
+  volatile unsigned long acked_quota;
   pthread_t ack_th;
 };
 
@@ -39,6 +41,10 @@ static int write_all(int fd, const void *buf, size_t n) {
   return 0;
 }
 
+static int read_exact(int fd, unsigned char* buf, size_t n);
+static int read_packet(int fd, unsigned char* type, unsigned char* body, size_t cap,
+                       size_t* rem_out);
+
 static int encode_remaining(unsigned char *out, size_t size) {
   int n = 0;
   do {
@@ -51,24 +57,27 @@ static int encode_remaining(unsigned char *out, size_t size) {
   return n;
 }
 
-static int mqtt_connect(int fd, const char *client_id) {
-  unsigned char body[128];
+static int mqtt_connect(int fd, const char* client_id, int protocol)
+{
+  unsigned char body[160];
   size_t off = 0;
   size_t id_len = strlen(client_id);
-  /* protocol name MQTT, level 4, flags=clean, keepalive 60 */
+  /* protocol name MQTT, level 4 or 5, flags=clean, keepalive 60 */
   body[off++] = 0;
   body[off++] = 4;
   memcpy(body + off, "MQTT", 4);
   off += 4;
-  body[off++] = 4;
+  body[off++] = (unsigned char)protocol;
   body[off++] = 0x02;
   body[off++] = 0;
   body[off++] = 60;
+  if (protocol >= 5)
+    body[off++] = 0; /* empty CONNECT properties */
   body[off++] = (unsigned char)(id_len >> 8);
   body[off++] = (unsigned char)(id_len);
   memcpy(body + off, client_id, id_len);
   off += id_len;
-  unsigned char pkt[160];
+  unsigned char pkt[192];
   size_t i = 0;
   pkt[i++] = 0x10;
   i += (size_t)encode_remaining(pkt + i, off);
@@ -76,16 +85,41 @@ static int mqtt_connect(int fd, const char *client_id) {
   i += off;
   if (write_all(fd, pkt, i) != 0)
     return -1;
-  unsigned char ack[4];
-  size_t got = 0;
-  while (got < 4) {
-    ssize_t k = read(fd, ack + got, 4 - got);
-    if (k <= 0)
-      return -1;
-    got += (size_t)k;
-  }
-  if (ack[0] != 0x20 || ack[3] != 0)
+  unsigned char type = 0;
+  unsigned char ack[32];
+  size_t rem = 0;
+  if (read_packet(fd, &type, ack, sizeof(ack), &rem) != 0)
     return -1;
+  if (type != 0x20 || rem < 2 || ack[1] != 0)
+    return -1;
+  return 0;
+}
+
+static int read_packet(int fd, unsigned char* type, unsigned char* body, size_t cap,
+                       size_t* rem_out)
+{
+  unsigned char first = 0;
+  if (read_exact(fd, &first, 1) != 0)
+    return -1;
+  size_t rem = 0;
+  unsigned shift = 0;
+  int more = 1;
+  int n = 0;
+  while (more && n < 4) {
+    unsigned char byte = 0;
+    if (read_exact(fd, &byte, 1) != 0)
+      return -1;
+    rem += (size_t)(byte & 0x7f) << shift;
+    shift += 7;
+    more = (byte & 0x80) != 0;
+    n++;
+  }
+  if (more || rem > cap)
+    return -1;
+  if (rem > 0 && read_exact(fd, body, rem) != 0)
+    return -1;
+  *type = first;
+  *rem_out = rem;
   return 0;
 }
 
@@ -137,7 +171,12 @@ static void *ack_reader(void *arg) {
       break;
     unsigned type = hdr[0] >> 4;
     if (type == 4 || type == 7) { /* PUBACK / PUBCOMP */
+      int reason = (rem >= 3) ? (int)body[2] : 0;
       p->acked++;
+      if (reason == 0x97)
+        p->acked_quota++;
+      else if (reason == 0)
+        p->acked_ok++;
       p->inflight--;
     } else if (type == 5 && rem >= 2) { /* PUBREC -> PUBREL */
       unsigned char rel[4] = {0x62, 2, body[0], body[1]};
@@ -157,8 +196,12 @@ struct flood_arg {
   int seconds;
   int window;
   int payload;
+  int protocol;
+  const char* prefix;
   unsigned long sent;
   unsigned long acked;
+  unsigned long acked_ok;
+  unsigned long acked_quota;
   int rc;
 };
 
@@ -188,8 +231,8 @@ static void *flood_one(void *arg) {
     return NULL;
   }
   char client_id[64];
-  snprintf(client_id, sizeof(client_id), "starve-pub-%d", a->index);
-  if (mqtt_connect(fd, client_id) != 0) {
+  snprintf(client_id, sizeof(client_id), "%s%d", a->prefix ? a->prefix : "starve-pub-", a->index);
+  if (mqtt_connect(fd, client_id, a->protocol ? a->protocol : 4) != 0) {
     close(fd);
     a->rc = 4;
     return NULL;
@@ -201,8 +244,10 @@ static void *flood_one(void *arg) {
   pthread_create(&p.ack_th, NULL, ack_reader, &p);
 
   size_t tlen = strlen(a->topic);
-  /* packet: 0x32 + remaining + 2+topic + 2 pid + payload */
-  size_t body_len = 2 + tlen + 2 + (size_t)a->payload;
+  const int protocol = a->protocol ? a->protocol : 4;
+  /* MQTT 5 QoS>0 PUBLISH inserts one properties-length byte after the packet id. */
+  const size_t props = protocol >= 5 ? 1 : 0;
+  size_t body_len = 2 + tlen + 2 + props + (size_t)a->payload;
   unsigned char remenc[4];
   int remn = encode_remaining(remenc, body_len);
   size_t pkt_len = 1 + (size_t)remn + body_len;
@@ -225,12 +270,24 @@ static void *flood_one(void *arg) {
   o += tlen;
   size_t pid_off = o;
   o += 2;
-  memset(pkt + o, 'x', (size_t)a->payload);
+  if (props)
+    pkt[o++] = 0;
+  unsigned char* payload = pkt + o;
+  memset(payload, 'x', (size_t)a->payload);
+  /* 12 字节及以上：前 4 字节是发布者序号，接着 8 字节是本连接的发送序号。 */
+  if (a->payload >= 12) {
+    uint32_t who = (uint32_t)a->index;
+    payload[0] = (unsigned char)(who >> 24);
+    payload[1] = (unsigned char)(who >> 16);
+    payload[2] = (unsigned char)(who >> 8);
+    payload[3] = (unsigned char)who;
+  }
 
   struct timespec start, now;
   clock_gettime(CLOCK_MONOTONIC, &start);
   uint16_t pid = 1;
   unsigned long sent = 0;
+  unsigned long seq = 0;
   for (;;) {
     clock_gettime(CLOCK_MONOTONIC, &now);
     if (now.tv_sec - start.tv_sec >= a->seconds)
@@ -243,6 +300,17 @@ static void *flood_one(void *arg) {
     }
     pkt[pid_off] = (unsigned char)(pid >> 8);
     pkt[pid_off + 1] = (unsigned char)pid;
+    if (a->payload >= 12) {
+      unsigned long n = seq++;
+      payload[4] = (unsigned char)(n >> 56);
+      payload[5] = (unsigned char)(n >> 48);
+      payload[6] = (unsigned char)(n >> 40);
+      payload[7] = (unsigned char)(n >> 32);
+      payload[8] = (unsigned char)(n >> 24);
+      payload[9] = (unsigned char)(n >> 16);
+      payload[10] = (unsigned char)(n >> 8);
+      payload[11] = (unsigned char)n;
+    }
     if (pid == 65535)
       pid = 1;
     else
@@ -262,14 +330,160 @@ stop:
   free(pkt);
   a->sent = sent;
   a->acked = p.acked;
+  a->acked_ok = p.acked_ok;
+  a->acked_quota = p.acked_quota;
   a->rc = 0;
   return NULL;
 }
 
+static int mqtt_subscribe(int fd, const char* topic)
+{
+  size_t tlen = strlen(topic);
+  unsigned char body[256];
+  size_t off = 0;
+  if (tlen > 200)
+    return -1;
+  body[off++] = 0;
+  body[off++] = 1;
+  body[off++] = 0; /* MQTT 5 empty properties */
+  body[off++] = (unsigned char)(tlen >> 8);
+  body[off++] = (unsigned char)tlen;
+  memcpy(body + off, topic, tlen);
+  off += tlen;
+  body[off++] = 0;
+  unsigned char pkt[320];
+  size_t i = 0;
+  pkt[i++] = 0x82;
+  i += (size_t)encode_remaining(pkt + i, off);
+  memcpy(pkt + i, body, off);
+  i += off;
+  if (write_all(fd, pkt, i) != 0)
+    return -1;
+  unsigned char type = 0;
+  unsigned char ack[64];
+  size_t rem = 0;
+  if (read_packet(fd, &type, ack, sizeof(ack), &rem) != 0)
+    return -1;
+  if ((type >> 4) != 9 || rem < 3 || ack[rem - 1] >= 0x80)
+    return -1;
+  return 0;
+}
+
+static int cmp_u64(const void* left, const void* right)
+{
+  uint64_t a = *(const uint64_t*)left;
+  uint64_t b = *(const uint64_t*)right;
+  if (a < b)
+    return -1;
+  if (a > b)
+    return 1;
+  return 0;
+}
+
+static int publish_latency_ns(unsigned char type, const unsigned char* body, size_t rem,
+                              uint64_t* out)
+{
+  int qos = (type >> 1) & 3;
+  if ((type >> 4) != 3 || rem < 2)
+    return -1;
+  size_t tlen = ((size_t)body[0] << 8) | body[1];
+  size_t index = 2 + tlen;
+  if (qos)
+    index += 2;
+  if (index >= rem)
+    return -1;
+  size_t props = body[index];
+  index += 1 + props;
+  if (index + 8 > rem)
+    return -1;
+  uint64_t sent = 0;
+  int i;
+  for (i = 0; i < 8; i++)
+    sent = (sent << 8) | body[index + i];
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+  *out = now_ns > sent ? now_ns - sent : 0;
+  return 0;
+}
+
+static int run_recv(int argc, char** argv)
+{
+  int latency = argc == 8 && strcmp(argv[7], "lat") == 0;
+  if (argc != 7 && !latency) {
+    fprintf(stderr, "usage: %s recv host port topic client_id expected [lat]\n", argv[0]);
+    return 2;
+  }
+  const char* host = argv[2];
+  int port = atoi(argv[3]);
+  const char* topic = argv[4];
+  const char* client_id = argv[5];
+  unsigned long expected = strtoul(argv[6], NULL, 10);
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0)
+    return 1;
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  int bufsz = 1 << 20;
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons((uint16_t)port);
+  if (inet_pton(AF_INET, host, &addr.sin_addr) != 1 ||
+      connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 ||
+      mqtt_connect(fd, client_id, 5) != 0 || mqtt_subscribe(fd, topic) != 0) {
+    close(fd);
+    return 4;
+  }
+  printf("recv ready\n");
+  fflush(stdout);
+  unsigned long got = 0;
+  uint64_t* samples = NULL;
+  if (latency && expected > 0)
+    samples = calloc(expected, sizeof(*samples));
+  while (got < expected) {
+    unsigned char type = 0;
+    unsigned char body[512];
+    size_t rem = 0;
+    if (read_packet(fd, &type, body, sizeof(body), &rem) != 0)
+      break;
+    if ((type >> 4) != 3)
+      continue;
+    if (samples != NULL) {
+      uint64_t delta = 0;
+      if (publish_latency_ns(type, body, rem, &delta) == 0)
+        samples[got] = delta;
+    }
+    got++;
+  }
+  unsigned long p99 = 0;
+  if (samples != NULL && got > 0) {
+    qsort(samples, got, sizeof(*samples), cmp_u64);
+    p99 = samples[(got - 1) * 99 / 100];
+  }
+  if (latency) {
+    unsigned long p50 = got > 0 ? samples[(got - 1) / 2] : 0;
+    unsigned long p90 = got > 0 ? samples[(got - 1) * 90 / 100] : 0;
+    unsigned long pmax = got > 0 ? samples[got - 1] : 0;
+    printf("recv count=%lu p50_ns=%lu p90_ns=%lu p99_ns=%lu max_ns=%lu\n", got, p50, p90, p99,
+           pmax);
+  } else
+    printf("recv count=%lu\n", got);
+  fflush(stdout);
+  free(samples);
+  close(fd);
+  return got == expected ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
-  /* flood host port topic npub seconds window payload */
-  if (argc != 8) {
-    fprintf(stderr, "usage: %s host port topic npub seconds window payload\n", argv[0]);
+  if (argc >= 2 && strcmp(argv[1], "recv") == 0)
+    return run_recv(argc, argv);
+  /* flood host port topic npub seconds window payload [protocol] [client_prefix] */
+  if (argc < 8 || argc > 10) {
+    fprintf(stderr,
+            "usage: %s host port topic npub seconds window payload [protocol] [client_prefix]\n",
+            argv[0]);
     return 2;
   }
   const char *host = argv[1];
@@ -279,7 +493,10 @@ int main(int argc, char **argv) {
   int seconds = atoi(argv[5]);
   int window = atoi(argv[6]);
   int payload = atoi(argv[7]);
-  if (npub < 1 || npub > 32 || seconds < 1 || window < 1 || payload < 1 || port <= 0) {
+  int protocol = argc >= 9 ? atoi(argv[8]) : 4;
+  const char* prefix = argc >= 10 ? argv[9] : "starve-pub-";
+  if (npub < 1 || npub > 32 || seconds < 1 || window < 1 || payload < 1 || port <= 0 ||
+      (protocol != 4 && protocol != 5) || prefix[0] == '\0') {
     fprintf(stderr, "bad args\n");
     return 2;
   }
@@ -295,18 +512,23 @@ int main(int argc, char **argv) {
     args[i].seconds = seconds;
     args[i].window = window;
     args[i].payload = payload;
+    args[i].protocol = protocol;
+    args[i].prefix = prefix;
     pthread_create(&ths[i], NULL, flood_one, &args[i]);
   }
-  unsigned long sent = 0, acked = 0;
+  unsigned long sent = 0, acked = 0, acked_ok = 0, acked_quota = 0;
   int rc = 0;
   for (int i = 0; i < npub; i++) {
     pthread_join(ths[i], NULL);
     sent += args[i].sent;
     acked += args[i].acked;
+    acked_ok += args[i].acked_ok;
+    acked_quota += args[i].acked_quota;
     if (args[i].rc)
       rc = args[i].rc;
   }
-  printf("flood sent=%lu acked=%lu rc=%d\n", sent, acked, rc);
+  printf("flood sent=%lu acked=%lu acked_ok=%lu acked_quota=%lu rc=%d\n", sent, acked, acked_ok,
+         acked_quota, rc);
   free(args);
   free(ths);
   return rc == 0 ? 0 : 1;

@@ -40,6 +40,8 @@ struct WorkerSendTask
   std::chrono::steady_clock::time_point enqueue_time;
   std::chrono::steady_clock::time_point retry_after;
   std::shared_ptr<auth::AuthorizationRequest> authorization;
+  std::shared_ptr<SessionQueueBudget> budget;
+  std::shared_ptr<QueueToken> queue_token;
   uint64_t ticket = 0;
   bool window_delay_counted = false;
 
@@ -54,10 +56,13 @@ struct WorkerSendTask
   }
 
   // 从PendingMessage创建的便利构造函数（推荐使用）
+  // 入队时间沿用收件箱里的时刻，不在提交给 worker 时刷新。
   WorkerSendTask(const PendingMessage& pending_msg)
       : shared_content(pending_msg.content),
         target_client_id(pending_msg.get_target_client_id()),
-        enqueue_time(std::chrono::steady_clock::now())
+        enqueue_time(pending_msg.enqueue_time),
+        budget(pending_msg.budget),
+        queue_token(pending_msg.queue_token)
   {
   }
 
@@ -118,6 +123,8 @@ class SendWorkerPool
   // Clients are sticky-hashed; a single hot subscriber uses one worker
   // (max_queue_size_), so a drain batch must not exceed this.
   size_t free_capacity_for(const MQTTString& client_id) const;
+  size_t worker_index_for(const MQTTString& client_id) const;
+  size_t worker_count() const { return worker_count_; }
 
   /**
    * @brief 获取统计信息
