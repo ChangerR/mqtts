@@ -130,20 +130,18 @@ def drain_qos0(client, version, expected, timeout):
 
 def count_qos0(client, expected, done):
     got = 0
+    idle_deadline = None
     while got < expected:
         try:
             header, _body = client.read(0.2)
         except TimeoutError:
-            if done.is_set() and got >= expected:
-                break
             if done.is_set():
-                # 发送已经结束，再给在途报文一个短窗口。
-                try:
-                    header, _body = client.read(0.2)
-                except TimeoutError:
+                if idle_deadline is None:
+                    idle_deadline = time.monotonic() + 20
+                if time.monotonic() >= idle_deadline:
                     break
-            else:
-                continue
+            continue
+        idle_deadline = None
         if header >> 4 == 3:
             got += 1
     return got
@@ -151,7 +149,9 @@ def count_qos0(client, expected, done):
 
 def slow_consumer_isolated(binary):
     topic = 'pr10/fan'
-    count = 20000
+    # 1 字节能全部躺进 SO_SNDBUF，发送耗时是 0。载荷总量必须大于发送缓冲。
+    count = 100000
+    payload = b'x' * 128
     fast_only = Broker(binary, 2, 60, 10, monitor=True, log_level='error')
     try:
         reader = Client(fast_only.port)
@@ -167,11 +167,15 @@ def slow_consumer_isolated(binary):
 
         thread = threading.Thread(target=collect)
         thread.start()
-        baseline = send_qos0(publisher, topic, b'x', count, 5)
+        snd = publisher.sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+        if count * len(payload) <= snd:
+            raise AssertionError('payload %d does not exceed SO_SNDBUF %d' % (
+                count * len(payload), snd))
+        baseline = send_qos0(publisher, topic, payload, count, 5)
         done.set()
-        thread.join(timeout=15)
+        thread.join(timeout=90)
         received = box.get('n', 0)
-        if received < int(count * 0.99):
+        if received != count:
             raise AssertionError('fast-only received %d / %d in %.3fs\n%s' % (
                 received, count, baseline, fast_only.tail()))
     finally:
@@ -195,14 +199,14 @@ def slow_consumer_isolated(binary):
 
         thread = threading.Thread(target=collect)
         thread.start()
-        elapsed = send_qos0(publisher, topic, b'x', count, 5)
+        elapsed = send_qos0(publisher, topic, payload, count, 5)
         done.set()
-        thread.join(timeout=15)
+        thread.join(timeout=90)
         received = box.get('n', 0)
         rejects = broker.wait_counter('publish_target_rejects', 1, timeout=8)
         print('slow isolated baseline=%.3fs mixed=%.3fs fast=%d rejects=%s' % (
             baseline, elapsed, received, rejects), flush=True)
-        if received < int(count * 0.99):
+        if received != count:
             raise AssertionError('fast consumer got %d / %d\n%s' % (received, count, broker.tail()))
         if elapsed >= baseline * 1.5:
             raise AssertionError('publisher took %.3fs, fast-only %.3fs\n%s' % (
@@ -212,15 +216,10 @@ def slow_consumer_isolated(binary):
 
 
 def backpressure_engages_without_loss(binary, flood):
-    broker = Broker(
-        binary, 1, 60, 10, monitor=True, log_level='error',
-        mqtt_overrides={
-            'max_queued_messages_per_session': 8,
-            'max_queued_messages_per_thread': 100000,
-            'publish_backpressure_max_wait_ms': 100,
-        },
-        retain={'max_deliver_per_subscribe': 8})
+    # 默认 session_cap=2000。1 字节配 cap=8 会把背压测成另一条路径。
+    broker = Broker(binary, 2, 60, 10, monitor=True, log_level='error')
     sent_count = 200000
+    payload = b'z' * 128
     reader = None
     try:
         reader = subprocess.Popen(
@@ -234,7 +233,7 @@ def backpressure_engages_without_loss(binary, flood):
                 ready, err, broker.tail()))
         publisher = Client(broker.port)
         connect(publisher, 'pr10-bp-pub', 5, 60)
-        send_qos0(publisher, 'pr10/bp', b'z', sent_count, 5)
+        send_qos0(publisher, 'pr10/bp', payload, sent_count, 5)
         try:
             out, err = reader.communicate(timeout=120)
         except subprocess.TimeoutExpired:
@@ -248,9 +247,61 @@ def backpressure_engages_without_loss(binary, flood):
         waits = broker.wait_counter('publish_backpressure_waits', 1, timeout=8)
         print('backpressure sent=%d received=%d waits=%s' % (
             sent_count, received, waits), flush=True)
-        if reader.returncode != 0 or received != sent_count:
+        if reader.returncode != 0 or received != sent_count or waits < 1:
             raise AssertionError('received %d sent %d waits %s stderr %s\n%s' % (
                 received, sent_count, waits, err, broker.tail()))
+    finally:
+        if reader is not None and reader.poll() is None:
+            reader.kill()
+            reader.wait(timeout=3)
+        broker.close()
+
+
+def stall_clears_after_drain(binary, flood):
+    # 一次 EAGAIN 之后排空并静置，同一条会话后续突发仍要背压，不能把 20 万条丢掉。
+    broker = Broker(binary, 2, 60, 10, monitor=True, log_level='error')
+    warmup = 1500
+    burst = 200000
+    payload = b'p' * 128
+    reader = None
+    try:
+        reader = subprocess.Popen(
+            [flood, 'stall-recover', '127.0.0.1', str(broker.port), 'pr10/stall',
+             'pr10-stall-sub', str(warmup), str(burst)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        ready = reader.stdout.readline()
+        if not ready.startswith('recv ready'):
+            err = reader.stderr.read() if reader.stderr else ''
+            raise AssertionError('receiver did not subscribe: %r %s\n%s' % (
+                ready, err, broker.tail()))
+        publisher = Client(broker.port)
+        connect(publisher, 'pr10-stall-pub', 5, 60)
+        send_qos0(publisher, 'pr10/stall', payload, warmup, 5)
+        drained_line = reader.stdout.readline()
+        if not drained_line.startswith('drained %d' % warmup):
+            raise AssertionError('warmup drain %r\n%s' % (drained_line, broker.tail()))
+        broker.wait_exact({'queued_messages': 0}, timeout=8)
+        burst_ready = reader.stdout.readline()
+        if not burst_ready.startswith('burst ready'):
+            raise AssertionError('burst not started: %r\n%s' % (burst_ready, broker.tail()))
+        before = broker.counter('publish_backpressure_waits') or 0
+        send_qos0(publisher, 'pr10/stall', payload, burst, 5)
+        try:
+            out, err = reader.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            reader.kill()
+            out, err = reader.communicate()
+            raise AssertionError('stall receiver timed out: %s %s\n%s' % (out, err, broker.tail()))
+        received = 0
+        match = re.search(r'recv count=(\d+)', out)
+        if match:
+            received = int(match.group(1))
+        waits = broker.wait_counter('publish_backpressure_waits', before + 1, timeout=8)
+        print('stall recover warmup=%d burst=%d received=%d waits=%s before=%s' % (
+            warmup, burst, received, waits, before), flush=True)
+        if reader.returncode != 0 or received != burst or waits <= before:
+            raise AssertionError('received %d burst %d waits %s before %s stderr %s\n%s' % (
+                received, burst, waits, before, err, broker.tail()))
     finally:
         if reader is not None and reader.poll() is None:
             reader.kill()
@@ -340,6 +391,7 @@ def main():
     qos1_success_means_delivered(args.broker, args.flood)
     slow_consumer_isolated(args.broker)
     backpressure_engages_without_loss(args.broker, args.flood)
+    stall_clears_after_drain(args.broker, args.flood)
     no_hol_across_clients(args.broker, args.flood)
     counters_drain_to_zero(args.broker)
     print('overload backpressure integration passed', flush=True)

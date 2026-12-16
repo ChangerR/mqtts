@@ -6,6 +6,7 @@
 #include <deque>
 #include <memory>
 #include <queue>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -41,30 +42,55 @@ struct WorkerSendTask
   std::chrono::steady_clock::time_point retry_after;
   std::shared_ptr<auth::AuthorizationRequest> authorization;
   std::shared_ptr<SessionQueueBudget> budget;
-  std::shared_ptr<QueueToken> queue_token;
-  uint64_t ticket = 0;
-  bool window_delay_counted = false;
+  // 提交时写好，完成路径不再从 MQTTString 现造一份。
+  std::string backlog_key;
+  uint64_t ticket;
+  bool window_delay_counted;
+  // 拷贝不带走配额，移动才转移。析构时若仍持有则归还。
+  bool quota_held;
+  ThreadLocalSessionManager* quota_owner;
 
-  WorkerSendTask() : enqueue_time(std::chrono::steady_clock::now()) {}
+  WorkerSendTask()
+      : enqueue_time(std::chrono::steady_clock::now()),
+        ticket(0),
+        window_delay_counted(false),
+        quota_held(false),
+        quota_owner(NULL)
+  {
+  }
 
   // 从共享内容创建任务
   WorkerSendTask(const SharedMessageContentPtr& content, const MQTTString& target)
       : shared_content(content),
         target_client_id(target),
-        enqueue_time(std::chrono::steady_clock::now())
+        enqueue_time(std::chrono::steady_clock::now()),
+        ticket(0),
+        window_delay_counted(false),
+        quota_held(false),
+        quota_owner(NULL)
   {
   }
 
-  // 从PendingMessage创建的便利构造函数（推荐使用）
-  // 入队时间沿用收件箱里的时刻，不在提交给 worker 时刷新。
-  WorkerSendTask(const PendingMessage& pending_msg)
+  // 从 PendingMessage 夺走配额。入队时间沿用收件箱里的时刻。
+  WorkerSendTask(PendingMessage& pending_msg)
       : shared_content(pending_msg.content),
         target_client_id(pending_msg.get_target_client_id()),
         enqueue_time(pending_msg.enqueue_time),
         budget(pending_msg.budget),
-        queue_token(pending_msg.queue_token)
+        ticket(0),
+        window_delay_counted(false),
+        quota_held(pending_msg.quota_held),
+        quota_owner(pending_msg.quota_owner)
   {
+    pending_msg.quota_held = false;
+    pending_msg.quota_owner = NULL;
   }
+
+  WorkerSendTask(const WorkerSendTask& other);
+  WorkerSendTask& operator=(const WorkerSendTask& other);
+  WorkerSendTask(WorkerSendTask&& other);
+  WorkerSendTask& operator=(WorkerSendTask&& other);
+  ~WorkerSendTask();
 
   // 便利访问方法
   const MQTTString& get_topic() const { return shared_content->topic_name; }
@@ -117,7 +143,7 @@ class SendWorkerPool
    * @param task 发送任务
    * @return 0成功，非0失败
    */
-  int submit_task(const WorkerSendTask& task);
+  int submit_task(WorkerSendTask& task);
 
   // Remaining slots on the worker that would receive this client_id.
   // Clients are sticky-hashed; a single hot subscriber uses one worker

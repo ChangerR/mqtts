@@ -1,11 +1,106 @@
 #include "mqtt_send_worker_pool.h"
 #include <algorithm>
+#include <utility>
 #include "logger.h"
 #include "mqtt_protocol_handler.h"
 #include "mqtt_session_info.h"
 #include "mqtt_session_manager_v2.h"
 
 namespace mqtt {
+
+WorkerSendTask::WorkerSendTask(const WorkerSendTask& other)
+    : shared_content(other.shared_content),
+      target_client_id(other.target_client_id),
+      enqueue_time(other.enqueue_time),
+      retry_after(other.retry_after),
+      authorization(other.authorization),
+      budget(other.budget),
+      backlog_key(other.backlog_key),
+      ticket(other.ticket),
+      window_delay_counted(other.window_delay_counted),
+      quota_held(false),
+      quota_owner(NULL)
+{
+}
+
+WorkerSendTask& WorkerSendTask::operator=(const WorkerSendTask& other)
+{
+  if (this != &other) {
+    if (quota_held && quota_owner != NULL) {
+      quota_held = false;
+      ThreadLocalSessionManager* owner = quota_owner;
+      quota_owner = NULL;
+      owner->release_queued(budget);
+    }
+    shared_content = other.shared_content;
+    target_client_id = other.target_client_id;
+    enqueue_time = other.enqueue_time;
+    retry_after = other.retry_after;
+    authorization = other.authorization;
+    budget = other.budget;
+    backlog_key = other.backlog_key;
+    ticket = other.ticket;
+    window_delay_counted = other.window_delay_counted;
+    quota_held = false;
+    quota_owner = NULL;
+  }
+  return *this;
+}
+
+WorkerSendTask::WorkerSendTask(WorkerSendTask&& other)
+    : shared_content(std::move(other.shared_content)),
+      target_client_id(std::move(other.target_client_id)),
+      enqueue_time(other.enqueue_time),
+      retry_after(other.retry_after),
+      authorization(std::move(other.authorization)),
+      budget(std::move(other.budget)),
+      backlog_key(std::move(other.backlog_key)),
+      ticket(other.ticket),
+      window_delay_counted(other.window_delay_counted),
+      quota_held(false),
+      quota_owner(NULL)
+{
+  quota_held = other.quota_held;
+  quota_owner = other.quota_owner;
+  other.quota_held = false;
+  other.quota_owner = NULL;
+}
+
+WorkerSendTask& WorkerSendTask::operator=(WorkerSendTask&& other)
+{
+  if (this != &other) {
+    if (quota_held && quota_owner != NULL) {
+      quota_held = false;
+      ThreadLocalSessionManager* owner = quota_owner;
+      quota_owner = NULL;
+      owner->release_queued(budget);
+    }
+    shared_content = std::move(other.shared_content);
+    target_client_id = std::move(other.target_client_id);
+    enqueue_time = other.enqueue_time;
+    retry_after = other.retry_after;
+    authorization = std::move(other.authorization);
+    budget = std::move(other.budget);
+    backlog_key = std::move(other.backlog_key);
+    ticket = other.ticket;
+    window_delay_counted = other.window_delay_counted;
+    quota_held = other.quota_held;
+    quota_owner = other.quota_owner;
+    other.quota_held = false;
+    other.quota_owner = NULL;
+  }
+  return *this;
+}
+
+WorkerSendTask::~WorkerSendTask()
+{
+  if (quota_held && quota_owner != NULL) {
+    quota_held = false;
+    ThreadLocalSessionManager* owner = quota_owner;
+    quota_owner = NULL;
+    owner->release_queued(budget);
+  }
+}
 
 SendWorkerPool::SendWorkerPool(size_t worker_count, size_t max_queue_size)
     : worker_count_(worker_count),
@@ -127,35 +222,37 @@ void SendWorkerPool::stop()
   }
 }
 
-int SendWorkerPool::submit_task(const WorkerSendTask& task)
+int SendWorkerPool::submit_task(WorkerSendTask& task)
 {
+  int ret = MQ_SUCCESS;
   if (!running_.load()) {
-    return MQ_ERR_INVALID_ARGS;
-  }
-
-  size_t worker_id = select_worker(task.get_target_client_id());
-  WorkerData* worker = workers_[worker_id].get();
-
-  {
-    CoroLockGuard lock(&worker->queue_mutex);  // 使用协程锁
-
-    if (worker->pending_count >= max_queue_size_) {
-      LOG_WARN("Worker {} queue full, dropping task for client: {}", worker_id,
-               from_mqtt_string(task.target_client_id));
-      return MQ_ERR_TIMEOUT_V2;
+    ret = MQ_ERR_INVALID_ARGS;
+  } else {
+    const size_t worker_id = select_worker(task.get_target_client_id());
+    WorkerData* worker = workers_[worker_id].get();
+    if (task.backlog_key.empty()) {
+      task.backlog_key = from_mqtt_string(task.get_target_client_id());
     }
-
-    worker->task_queue.push(task);
-    worker->task_queue.back().ticket = ++worker->next_ticket;
-    worker->client_order[from_mqtt_string(task.get_target_client_id())].push_back(worker->next_ticket);
-    ++worker->pending_count;
+    {
+      CoroLockGuard lock(&worker->queue_mutex);
+      if (worker->pending_count >= max_queue_size_) {
+        LOG_WARN("Worker {} queue full, dropping task for client: {}", worker_id, task.backlog_key);
+        ret = MQ_ERR_TIMEOUT_V2;
+      } else {
+        const uint64_t ticket = ++worker->next_ticket;
+        worker->task_queue.push(std::move(task));
+        WorkerSendTask& queued_task = worker->task_queue.back();
+        queued_task.ticket = ticket;
+        worker->client_order[queued_task.backlog_key].push_back(ticket);
+        ++worker->pending_count;
+      }
+    }
+    if (ret == MQ_SUCCESS) {
+      worker->task_available.signal();
+      total_submitted_.fetch_add(1);
+    }
   }
-
-  // 通知Worker有新任务
-  worker->task_available.signal();
-  total_submitted_.fetch_add(1);
-
-  return MQ_SUCCESS;
+  return ret;
 }
 
 size_t SendWorkerPool::free_capacity_for(const MQTTString& client_id) const
@@ -207,7 +304,7 @@ void SendWorkerPool::worker_main(size_t worker_id)
     {
       CoroLockGuard lock(&worker->queue_mutex);  // 使用协程锁
       if (!worker->task_queue.empty()) {
-        task = worker->task_queue.front();
+        task = std::move(worker->task_queue.front());
         worker->task_queue.pop();
         has_task = true;
       }
@@ -216,7 +313,7 @@ void SendWorkerPool::worker_main(size_t worker_id)
     if (has_task) {
       // 处理任务
       auto start_time = std::chrono::steady_clock::now();
-      const std::string client = from_mqtt_string(task.get_target_client_id());
+      const std::string& client = task.backlog_key;
       bool behind_head = false;
       bool head_window_blocked = false;
       {

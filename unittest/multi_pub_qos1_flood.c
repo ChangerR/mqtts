@@ -407,6 +407,130 @@ static int publish_latency_ns(unsigned char type, const unsigned char* body, siz
   return 0;
 }
 
+struct bufread
+{
+  int fd;
+  unsigned char data[1 << 16];
+  size_t len;
+  size_t off;
+};
+
+static int buf_exact(struct bufread* in, unsigned char* dst, size_t n)
+{
+  while (n > 0) {
+    if (in->off >= in->len) {
+      ssize_t got = read(in->fd, in->data, sizeof(in->data));
+      if (got <= 0)
+        return -1;
+      in->len = (size_t)got;
+      in->off = 0;
+    }
+    size_t have = in->len - in->off;
+    size_t take = have < n ? have : n;
+    memcpy(dst, in->data + in->off, take);
+    in->off += take;
+    dst += take;
+    n -= take;
+  }
+  return 0;
+}
+
+static int buf_packet(struct bufread* in, unsigned char* type, unsigned char* body, size_t cap,
+                      size_t* rem_out)
+{
+  unsigned char first = 0;
+  if (buf_exact(in, &first, 1) != 0)
+    return -1;
+  size_t rem = 0;
+  unsigned shift = 0;
+  int more = 1;
+  int n = 0;
+  while (more && n < 4) {
+    unsigned char byte = 0;
+    if (buf_exact(in, &byte, 1) != 0)
+      return -1;
+    rem += (size_t)(byte & 0x7f) << shift;
+    shift += 7;
+    more = (byte & 0x80) != 0;
+    n++;
+  }
+  if (more || rem > cap)
+    return -1;
+  if (rem > 0 && buf_exact(in, body, rem) != 0)
+    return -1;
+  *type = first;
+  *rem_out = rem;
+  return 0;
+}
+
+static unsigned long read_publishes(int fd, unsigned long expected)
+{
+  struct bufread in;
+  memset(&in, 0, sizeof(in));
+  in.fd = fd;
+  unsigned long got = 0;
+  while (got < expected) {
+    unsigned char type = 0;
+    unsigned char body[512];
+    size_t rem = 0;
+    if (buf_packet(&in, &type, body, sizeof(body), &rem) != 0)
+      break;
+    if ((type >> 4) == 3)
+      got++;
+  }
+  return got;
+}
+
+/* 先停读 250ms 触发一次 EAGAIN，排空 warmup 条，静置 1.8s，再全速读 burst 条。 */
+static int run_stall_recover(int argc, char** argv)
+{
+  if (argc != 8) {
+    fprintf(stderr, "usage: %s stall-recover host port topic client_id warmup burst\n", argv[0]);
+    return 2;
+  }
+  const char* host = argv[2];
+  int port = atoi(argv[3]);
+  const char* topic = argv[4];
+  const char* client_id = argv[5];
+  unsigned long warmup = strtoul(argv[6], NULL, 10);
+  unsigned long burst = strtoul(argv[7], NULL, 10);
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0)
+    return 1;
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  int bufsz = 1 << 20;
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons((uint16_t)port);
+  if (inet_pton(AF_INET, host, &addr.sin_addr) != 1 ||
+      connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 ||
+      mqtt_connect(fd, client_id, 5) != 0 || mqtt_subscribe(fd, topic) != 0) {
+    close(fd);
+    return 4;
+  }
+  printf("recv ready\n");
+  fflush(stdout);
+  usleep(250000);
+  unsigned long drained = read_publishes(fd, warmup);
+  printf("drained %lu\n", drained);
+  fflush(stdout);
+  if (drained != warmup) {
+    close(fd);
+    return 1;
+  }
+  usleep(1800000);
+  printf("burst ready\n");
+  fflush(stdout);
+  unsigned long got = read_publishes(fd, burst);
+  printf("recv count=%lu\n", got);
+  fflush(stdout);
+  close(fd);
+  return got == burst ? 0 : 1;
+}
+
 static int run_recv(int argc, char** argv)
 {
   int latency = argc == 8 && strcmp(argv[7], "lat") == 0;
@@ -440,13 +564,19 @@ static int run_recv(int argc, char** argv)
   fflush(stdout);
   unsigned long got = 0;
   uint64_t* samples = NULL;
+  struct bufread in;
+  memset(&in, 0, sizeof(in));
+  in.fd = fd;
   if (latency && expected > 0)
     samples = calloc(expected, sizeof(*samples));
   while (got < expected) {
     unsigned char type = 0;
     unsigned char body[512];
     size_t rem = 0;
-    if (read_packet(fd, &type, body, sizeof(body), &rem) != 0)
+    /* 延迟采样不能预读，否则时间戳含进了已经在用户缓冲里的报文。 */
+    int packet_rc = latency ? read_packet(fd, &type, body, sizeof(body), &rem)
+                            : buf_packet(&in, &type, body, sizeof(body), &rem);
+    if (packet_rc != 0)
       break;
     if ((type >> 4) != 3)
       continue;
@@ -476,9 +606,12 @@ static int run_recv(int argc, char** argv)
   return got == expected ? 0 : 1;
 }
 
-int main(int argc, char **argv) {
+int main(int argc, char** argv)
+{
   if (argc >= 2 && strcmp(argv[1], "recv") == 0)
     return run_recv(argc, argv);
+  if (argc >= 2 && strcmp(argv[1], "stall-recover") == 0)
+    return run_stall_recover(argc, argv);
   /* flood host port topic npub seconds window payload [protocol] [client_prefix] */
   if (argc < 8 || argc > 10) {
     fprintf(stderr,

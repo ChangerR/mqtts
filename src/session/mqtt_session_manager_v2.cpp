@@ -238,6 +238,13 @@ bool budget_is_stalled(const SessionQueueBudget& budget, int64_t now_ms, uint32_
   return stalled;
 }
 
+void release_pending_quota(PendingMessageInfo* message)
+{
+  if (message != NULL && message->quota_owner != NULL) {
+    message->quota_owner->release_queued(message->budget);
+  }
+}
+
 }  // namespace
 
 //==============================================================================
@@ -460,57 +467,59 @@ SafeHandlerRef ThreadLocalSessionManager::get_safe_handler(const MQTTString& cli
 
 void ThreadLocalSessionManager::set_queue_limits(uint32_t session_cap, uint32_t thread_cap)
 {
-  session_cap_ = session_cap < 1 ? 1 : session_cap;
-  thread_cap_ = thread_cap < session_cap_ ? session_cap_ : thread_cap;
+  const uint32_t session = session_cap < 1 ? 1 : session_cap;
+  const uint32_t thread = thread_cap < session ? session : thread_cap;
+  session_cap_.store(session, std::memory_order_relaxed);
+  thread_cap_.store(thread, std::memory_order_relaxed);
 }
 
-void ThreadLocalSessionManager::destroy_queue_token(QueueToken* token)
-{
-  if (token != NULL) {
-    if (token->owner != NULL) {
-      token->owner->note_queue_released(token->budget);
-    }
-    delete token;
-  }
-}
-
-void ThreadLocalSessionManager::note_queue_released(
-    const std::shared_ptr<SessionQueueBudget>& budget)
+void ThreadLocalSessionManager::release_queued(std::shared_ptr<SessionQueueBudget>& budget)
 {
   if (budget) {
-    uint32_t queued = budget->queued.load(std::memory_order_relaxed);
-    if (queued > 0) {
-      budget->queued.fetch_sub(1, std::memory_order_relaxed);
+    const uint32_t previous = budget->queued.fetch_sub(1, std::memory_order_acq_rel);
+    if (previous > 0) {
+      const uint32_t now = previous - 1;
+      const uint32_t session_low = session_cap_.load(std::memory_order_relaxed) / 4;
+      // 积压回到低水位才清 stall。只 CAS 一次，避免抹掉并发写入的新 EAGAIN。
+      if (now <= session_low) {
+        int64_t last = budget->last_stall_ms.load(std::memory_order_acquire);
+        if (last != 0) {
+          budget->last_stall_ms.compare_exchange_strong(
+              last, static_cast<int64_t>(0), std::memory_order_release, std::memory_order_relaxed);
+        }
+      }
     }
   }
-  size_t total = queued_total_.load(std::memory_order_relaxed);
+  const size_t total = queued_total_.load(std::memory_order_relaxed);
   if (total > 0) {
     queued_total_.fetch_sub(1, std::memory_order_relaxed);
   }
+  budget.reset();
 }
 
-int ThreadLocalSessionManager::admit_queued(const std::shared_ptr<SessionQueueBudget>& budget,
-                                            std::shared_ptr<QueueToken>& token)
+int ThreadLocalSessionManager::admit_queued(PendingMessageInfo& message)
 {
   int ret = MQ_SUCCESS;
-  token.reset();
-  const bool session_full =
-      budget && budget->queued.load(std::memory_order_relaxed) >= session_cap_;
-  const bool thread_full = queued_total_.load(std::memory_order_relaxed) >= thread_cap_;
-  if (session_full || thread_full) {
-    // 发布线程会调用到目标线程的计数器。字段是 atomic，relaxed 只用于汇总。
-    protocol_counters_.publish_target_rejects.fetch_add(1, std::memory_order_relaxed);
-    log_queue_full("session or thread queue cap");
-    ret = MQ_ERR_QUEUE_FULL;
-  } else {
-    if (budget) {
-      budget->queued.fetch_add(1, std::memory_order_relaxed);
+  if (!message.quota_held) {
+    const uint32_t session_cap = session_cap_.load(std::memory_order_relaxed);
+    const uint32_t thread_cap = thread_cap_.load(std::memory_order_relaxed);
+    const bool session_full =
+        message.budget && message.budget->queued.load(std::memory_order_relaxed) >= session_cap;
+    const bool thread_full = queued_total_.load(std::memory_order_relaxed) >= thread_cap;
+    if (session_full || thread_full) {
+      // 发布线程会调用到目标线程的计数器。字段是 atomic，relaxed 只用于汇总。
+      protocol_counters_.publish_target_rejects.fetch_add(1, std::memory_order_relaxed);
+      log_queue_full("session or thread queue cap");
+      ret = MQ_ERR_QUEUE_FULL;
+    } else {
+      if (message.budget) {
+        message.budget->queued.fetch_add(1, std::memory_order_relaxed);
+      }
+      queued_total_.fetch_add(1, std::memory_order_relaxed);
+      message.quota_held = true;
+      message.quota_owner = this;
+      message.quota_release = &release_pending_quota;
     }
-    queued_total_.fetch_add(1, std::memory_order_relaxed);
-    QueueToken* created = new QueueToken();
-    created->owner = this;
-    created->budget = budget;
-    token.reset(created, &ThreadLocalSessionManager::destroy_queue_token);
   }
   return ret;
 }
@@ -531,12 +540,12 @@ int ThreadLocalSessionManager::enqueue_message(const PendingMessage& message)
     ret = MQ_ERR_PARAM_V2;
   } else {
     PendingMessage queued(message);
-    if (MQ_FAIL(admit_queued(queued.budget, queued.queue_token))) {
+    if (MQ_FAIL(admit_queued(queued))) {
       ret = MQ_ERR_QUEUE_FULL;
     } else {
       {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        pending_messages_.push_back(queued);
+        pending_messages_.push_back(std::move(queued));
         has_new_messages_.store(true);
         note_inbox_added(1);
       }
@@ -574,12 +583,12 @@ int ThreadLocalSessionManager::enqueue_shared_message(
     PendingMessageInfo message_info(content, target_client_id);
     PendingMessage message(message_info);
     message.budget = budget;
-    if (MQ_FAIL(admit_queued(message.budget, message.queue_token))) {
+    if (MQ_FAIL(admit_queued(message))) {
       ret = MQ_ERR_QUEUE_FULL;
     } else {
       {
         std::lock_guard<std::mutex> lock(queue_mutex_);
-        pending_messages_.push_back(message);
+        pending_messages_.push_back(std::move(message));
         has_new_messages_.store(true);
         note_inbox_added(1);
       }
@@ -619,10 +628,10 @@ int ThreadLocalSessionManager::enqueue_shared_messages(
         if (i < budgets.size()) {
           message.budget = budgets[i];
         }
-        if (MQ_FAIL(admit_queued(message.budget, message.queue_token))) {
+        if (MQ_FAIL(admit_queued(message))) {
           ++rejected;
         } else {
-          accepted.push_back(message);
+          accepted.push_back(std::move(message));
         }
       }
     }
@@ -632,7 +641,7 @@ int ThreadLocalSessionManager::enqueue_shared_messages(
         std::lock_guard<std::mutex> lock(queue_mutex_);
         size_t added = 0;
         while (!accepted.empty()) {
-          pending_messages_.push_back(accepted.front());
+          pending_messages_.push_back(std::move(accepted.front()));
           accepted.pop_front();
           ++added;
         }
@@ -780,8 +789,12 @@ void ThreadLocalSessionManager::on_worker_capacity_freed()
 
 void ThreadLocalSessionManager::on_send_task_done(size_t worker_id, WorkerSendTask& task)
 {
-  task.queue_token.reset();
-  const std::string key = from_mqtt_string(task.get_target_client_id());
+  if (task.quota_held) {
+    task.quota_held = false;
+    task.quota_owner = NULL;
+    release_queued(task.budget);
+  }
+  const std::string& key = task.backlog_key;
   std::unordered_map<std::string, ClientBacklog>::iterator found = backlogs_.find(key);
   if (found != backlogs_.end()) {
     ClientBacklog& backlog = found->second;
@@ -797,9 +810,9 @@ void ThreadLocalSessionManager::on_send_task_done(size_t worker_id, WorkerSendTa
       backlogs_.erase(found);
     }
   }
-  if (worker_id < blocked_by_worker_.size()) {
-    const std::vector<std::string> blocked = blocked_by_worker_[worker_id];
-    blocked_by_worker_[worker_id].clear();
+  if (worker_id < blocked_by_worker_.size() && !blocked_by_worker_[worker_id].empty()) {
+    std::vector<std::string> blocked;
+    blocked.swap(blocked_by_worker_[worker_id]);
     for (size_t i = 0; i < blocked.size(); ++i) {
       std::unordered_map<std::string, ClientBacklog>::iterator waiting = backlogs_.find(blocked[i]);
       if (waiting != backlogs_.end()) {
@@ -911,17 +924,16 @@ void ThreadLocalSessionManager::dispatcher_main()
       break;
     }
     (void)process_control_messages();
-    const int dispatched = process_pending_messages_nowait(kDispatchBatch);
+    (void)process_pending_messages_nowait(kDispatchBatch);
     const bool more = has_inbox_work() || backlog_messages_ != 0;
-    if (!more) {
+    if (!more || !ready_clients_.empty()) {
+      // 还有可派发的客户端就马上继续，不再空等 1ms。
       dispatch_blocked_ = false;
-    } else if (dispatched > 0) {
-      dispatch_blocked_ = false;
-      // 积压时让出一次，worker 先于下一次 epoll 运行。空等 1ms 只出现在队列超过一批时。
-      (void)runtime::current_runtime().wait(-1, 0, 1);
     } else {
+      // 在途已到每个客户端的上限，等 worker 完成后再派。信号在 wait 入队之后才会到。
       dispatch_blocked_ = true;
       (void)dispatch_cond_.wait(kDispatcherIdleWaitMs);
+      dispatch_blocked_ = false;
     }
   }
 }
@@ -1008,7 +1020,6 @@ int ThreadLocalSessionManager::process_pending_messages_nowait(int max_process_c
             WorkerSendTask task(message);
             const int submit_result = worker_pool_->submit_task(task);
             if (submit_result == MQ_SUCCESS) {
-              message.queue_token.reset();
               backlog.messages.pop_front();
               if (backlog_messages_ > 0) {
                 --backlog_messages_;
@@ -1016,9 +1027,11 @@ int ThreadLocalSessionManager::process_pending_messages_nowait(int max_process_c
               ++backlog.in_worker;
               ++dispatched_count;
               ++sent;
-              task.queue_token.reset();
             } else if (submit_result == MQ_ERR_TIMEOUT_V2) {
-              task.queue_token.reset();
+              message.quota_held = task.quota_held;
+              message.quota_owner = task.quota_owner;
+              task.quota_held = false;
+              task.quota_owner = NULL;
               const size_t worker_id = worker_pool_->worker_index_for(message.target_client_id);
               if (!backlog.worker_blocked && worker_id < blocked_by_worker_.size()) {
                 blocked_by_worker_[worker_id].push_back(key);
@@ -1027,7 +1040,6 @@ int ThreadLocalSessionManager::process_pending_messages_nowait(int max_process_c
               log_dispatch_fail(message.target_client_id);
               blocked = true;
             } else {
-              task.queue_token.reset();
               log_dispatch_fail(message.target_client_id);
               backlog.messages.pop_front();
               if (backlog_messages_ > 0) {
@@ -2009,136 +2021,148 @@ ThreadLocalSessionManager* GlobalSessionManager::get_thread_manager()
 int GlobalSessionManager::register_session(const MQTTString& client_id,
                                            MQTTProtocolHandler* handler)
 {
+  int ret = MQ_SUCCESS;
   if (!handler) {
     LOG_ERROR("Cannot register session: handler is null");
-    return MQ_ERR_PARAM_V2;
-  }
+    ret = MQ_ERR_PARAM_V2;
+  } else {
+    std::string client_id_str = from_mqtt_string(client_id);
+    ThreadLocalSessionManager* thread_manager = get_thread_manager();
+    if (!thread_manager) {
+      LOG_ERROR("No thread manager available for session registration");
+      ret = MQ_ERR_SESSION_THREAD_MISMATCH;
+    } else {
+      // 先占住 Client ID，再投递接管。等待期间不能持有任何 OS 锁。
+      std::shared_ptr<SessionTakeoverGate> gate(new SessionTakeoverGate());
+      ThreadLocalSessionManager* existing = NULL;
+      const int timeout_ms = thread_manager->get_session_removal_timeout_ms();
+      const std::chrono::steady_clock::time_point deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+      bool reservation_ready = false;
+      while (ret == MQ_SUCCESS && !reservation_ready) {
+        std::shared_ptr<SessionTakeoverGate> blocker;
+        {
+          WriteLockGuard lock(client_index_mutex_);
+          std::unordered_map<std::string, std::shared_ptr<SessionTakeoverGate>>::iterator reserved =
+              client_reservations_.find(client_id_str);
+          // 占位要保留到索引安装完成。只等 done 会让下一个连接在发布前抢走 Client ID。
+          if (reserved != client_reservations_.end() && reserved->second &&
+              reserved->second != gate) {
+            blocker = reserved->second;
+          } else {
+            client_reservations_[client_id_str] = gate;
+            std::unordered_map<std::string, ClientRoute>::iterator found =
+                client_to_manager_.find(client_id_str);
+            existing = found == client_to_manager_.end() ? NULL : found->second.manager;
+          }
+        }
+        if (!blocker) {
+          reservation_ready = true;
+        } else {
+          const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+          if (now >= deadline) {
+            // 没装上自己的占位，不能按自己的 gate 去释放别人的。
+            LOG_WARN("Timed out waiting for in-flight session takeover of {}", client_id_str);
+            ret = MQ_ERR_TIMEOUT_V2;
+          } else {
+            int slice_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            if (slice_ms > 10) {
+              slice_ms = 10;
+            }
+            if (slice_ms < 1) {
+              slice_ms = 1;
+            }
+            runtime::current_runtime().wait(-1, 0, slice_ms);
+          }
+        }
+      }
 
-  std::string client_id_str = from_mqtt_string(client_id);
-  ThreadLocalSessionManager* thread_manager = get_thread_manager();
+      if (ret == MQ_SUCCESS) {
+        bool held = true;
+        // 非泛型 lambda，只释放自己装上的占位。
+        auto release_reservation = [&]() {
+          if (held) {
+            held = false;
+            WriteLockGuard lock(client_index_mutex_);
+            std::unordered_map<std::string, std::shared_ptr<SessionTakeoverGate>>::iterator
+                reserved = client_reservations_.find(client_id_str);
+            if (reserved != client_reservations_.end() && reserved->second == gate) {
+              client_reservations_.erase(reserved);
+            }
+          }
+        };
 
-  if (!thread_manager) {
-    LOG_ERROR("No thread manager available for session registration");
-    return MQ_ERR_SESSION_THREAD_MISMATCH;
-  }
+        if (existing) {
+          const int posted = existing->enqueue_takeover(client_id_str, handler, gate);
+          if (posted != MQ_SUCCESS) {
+            release_reservation();
+            ret = posted;
+          } else {
+            // 同一个 deadline 覆盖两段等待，CONNECT 总能在移除超时内拿到 CONNACK。
+            while (ret == MQ_SUCCESS && !gate->done.load(std::memory_order_acquire)) {
+              const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+              if (now >= deadline) {
+                break;
+              }
+              int slice_ms = static_cast<int>(
+                  std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+              if (slice_ms > 10) {
+                slice_ms = 10;
+              }
+              if (slice_ms < 1) {
+                slice_ms = 1;
+              }
+              runtime::current_runtime().wait(-1, 0, slice_ms);
+            }
+            if (!gate->done.load(std::memory_order_acquire)) {
+              // 一旦 armed，旧线程自己收尾，只碰 gate，不再碰这里。
+              const bool armed = !gate->cancel();
+              if (!armed || !gate->done.load(std::memory_order_acquire)) {
+                LOG_WARN("Timed out waiting for session takeover of {} ({})", client_id_str,
+                         armed ? "old connection still cleaning up" : "request never picked up");
+                release_reservation();
+                ret = MQ_ERR_TIMEOUT_V2;
+              }
+            }
+          }
+        }
 
-  // 先占住 Client ID，再投递接管。等待期间不能持有任何 OS 锁。
-  auto gate = std::make_shared<SessionTakeoverGate>();
-  ThreadLocalSessionManager* existing = nullptr;
-  const int timeout_ms = thread_manager->get_session_removal_timeout_ms();
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-
-  while (true) {
-    std::shared_ptr<SessionTakeoverGate> blocker;
-    {
-      WriteLockGuard lock(client_index_mutex_);
-      auto reserved = client_reservations_.find(client_id_str);
-      // 占位要保留到索引安装完成。只等 done 会让下一个连接在发布前抢走 Client ID。
-      if (reserved != client_reservations_.end() && reserved->second && reserved->second != gate) {
-        blocker = reserved->second;
-      } else {
-        client_reservations_[client_id_str] = gate;
-        auto found = client_to_manager_.find(client_id_str);
-        existing = found == client_to_manager_.end() ? nullptr : found->second.manager;
+        if (ret == MQ_SUCCESS) {
+          const int registered = thread_manager->register_handler(client_id, handler);
+          if (registered != MQ_SUCCESS) {
+            release_reservation();
+            ret = registered;
+          } else {
+            // 占位还在自己手里时才发布索引，避免后写的连接覆盖先完成的主人。
+            {
+              WriteLockGuard lock(client_index_mutex_);
+              std::unordered_map<std::string, std::shared_ptr<SessionTakeoverGate>>::iterator
+                  reserved = client_reservations_.find(client_id_str);
+              if (reserved != client_reservations_.end() && reserved->second == gate) {
+                ClientRoute route;
+                route.manager = thread_manager;
+                route.budget.reset(new SessionQueueBudget());
+                handler->set_queue_budget(route.budget);
+                client_to_manager_[client_id_str] = route;
+                client_reservations_.erase(reserved);
+                held = false;
+              }
+            }
+            if (held) {
+              thread_manager->unregister_handler(client_id);
+              release_reservation();
+              ret = MQ_ERR_TIMEOUT_V2;
+            } else {
+              LOG_INFO("Session registered globally: {} thread {}", client_id_str,
+                       std::hash<std::thread::id>{}(thread_manager->get_thread_id()));
+            }
+          }
+        }
       }
     }
-    if (!blocker) {
-      break;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      LOG_WARN("Timed out waiting for in-flight session takeover of {}", client_id_str);
-      return MQ_ERR_TIMEOUT_V2;
-    }
-    int slice_ms = static_cast<int>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
-    if (slice_ms > 10) {
-      slice_ms = 10;
-    }
-    if (slice_ms < 1) {
-      slice_ms = 1;
-    }
-    runtime::current_runtime().wait(-1, 0, slice_ms);
   }
-
-  bool held = true;
-  auto release_reservation = [&]() {
-    if (!held) {
-      return;
-    }
-    held = false;
-    WriteLockGuard lock(client_index_mutex_);
-    auto reserved = client_reservations_.find(client_id_str);
-    if (reserved != client_reservations_.end() && reserved->second == gate) {
-      client_reservations_.erase(reserved);
-    }
-  };
-
-  if (existing) {
-    const int posted = existing->enqueue_takeover(client_id_str, handler, gate);
-    if (posted != MQ_SUCCESS) {
-      release_reservation();
-      return posted;
-    }
-    // One deadline covers both waits, so CONNECT always gets its CONNACK within the removal timeout.
-    const auto takeover_deadline = deadline;
-    while (!gate->done.load(std::memory_order_acquire)) {
-      const auto now = std::chrono::steady_clock::now();
-      if (now >= takeover_deadline) {
-        break;
-      }
-      int slice_ms = static_cast<int>(
-          std::chrono::duration_cast<std::chrono::milliseconds>(takeover_deadline - now).count());
-      if (slice_ms > 10) {
-        slice_ms = 10;
-      }
-      if (slice_ms < 1) {
-        slice_ms = 1;
-      }
-      runtime::current_runtime().wait(-1, 0, slice_ms);
-    }
-    if (!gate->done.load(std::memory_order_acquire)) {
-      // Once armed, the old thread finishes its own cleanup and only touches the gate, never us.
-      const bool armed = !gate->cancel();
-      if (!armed || !gate->done.load(std::memory_order_acquire)) {
-        LOG_WARN("Timed out waiting for session takeover of {} ({})", client_id_str,
-                 armed ? "old connection still cleaning up" : "request never picked up");
-        release_reservation();
-        return MQ_ERR_TIMEOUT_V2;
-      }
-    }
-  }
-
-  // 在线程管理器中注册handler
-  int result = thread_manager->register_handler(client_id, handler);
-  if (result != MQ_SUCCESS) {
-    release_reservation();
-    return result;
-  }
-
-  // 占位还在自己手里时才发布索引，避免后写的连接覆盖先完成的主人。
-  {
-    WriteLockGuard lock(client_index_mutex_);
-    auto reserved = client_reservations_.find(client_id_str);
-    if (reserved != client_reservations_.end() && reserved->second == gate) {
-      ClientRoute route;
-      route.manager = thread_manager;
-      route.budget.reset(new SessionQueueBudget());
-      handler->set_queue_budget(route.budget);
-      client_to_manager_[client_id_str] = route;
-      client_reservations_.erase(reserved);
-      held = false;
-    }
-  }
-  if (held) {
-    thread_manager->unregister_handler(client_id);
-    release_reservation();
-    return MQ_ERR_TIMEOUT_V2;
-  }
-
-  LOG_INFO("Session registered globally: {} thread {}", client_id_str,
-           std::hash<std::thread::id>{}(thread_manager->get_thread_id()));
-  return MQ_SUCCESS;
+  return ret;
 }
 
 int GlobalSessionManager::unregister_session(const MQTTString& client_id)

@@ -175,6 +175,8 @@ class ThreadLocalSessionManager
   void on_worker_capacity_freed();
   // 仅属主线程。任务离开 worker 队列（送达、失败、过期）后调用，取代 on_worker_capacity_freed。
   void on_send_task_done(size_t worker_id, WorkerSendTask& task);
+  // 任意线程。归还一次 admit。queued 降到 session_low 及以下时清掉 last_stall_ms。
+  void release_queued(std::shared_ptr<SessionQueueBudget>& budget);
   bool has_inbox_work() const { return inbox_count_.load(std::memory_order_acquire) != 0; }
   size_t queued_total() const { return queued_total_.load(std::memory_order_relaxed); }
   void set_queue_limits(uint32_t session_cap, uint32_t thread_cap);
@@ -284,9 +286,9 @@ class ThreadLocalSessionManager
   bool dispatch_blocked_;
   // 跨线程共享。已准入、尚未 release 的消息数。只用于限流，relaxed 即可。
   std::atomic<size_t> queued_total_;
-  // 仅属主线程读取。会话上限与线程上限。
-  uint32_t session_cap_;
-  uint32_t thread_cap_;
+  // 发布线程在 admit_queued 里读取，relaxed。会话上限与线程上限。
+  std::atomic<uint32_t> session_cap_;
+  std::atomic<uint32_t> thread_cap_;
 
   // 仅属主线程访问。按客户端拆开的待分发积压，避免一个慢客户端堵住同线程其他人。
   struct ClientBacklog
@@ -316,10 +318,7 @@ class ThreadLocalSessionManager
   // 调用方持有 queue_mutex_。
   void note_inbox_added(size_t count);
   void note_inbox_removed(size_t count);
-  int admit_queued(const std::shared_ptr<SessionQueueBudget>& budget,
-                   std::shared_ptr<QueueToken>& token);
-  void note_queue_released(const std::shared_ptr<SessionQueueBudget>& budget);
-  static void destroy_queue_token(QueueToken* token);
+  int admit_queued(PendingMessageInfo& message);
   void release_messages(std::deque<PendingMessage>& messages);
 };
 
