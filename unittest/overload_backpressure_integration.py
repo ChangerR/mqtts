@@ -128,90 +128,84 @@ def drain_qos0(client, version, expected, timeout):
     return got
 
 
-def count_qos0(client, expected, done):
-    got = 0
-    idle_deadline = None
-    while got < expected:
-        try:
-            header, _body = client.read(0.2)
-        except TimeoutError:
-            if done.is_set():
-                if idle_deadline is None:
-                    idle_deadline = time.monotonic() + 20
-                if time.monotonic() >= idle_deadline:
-                    break
-            continue
-        idle_deadline = None
-        if header >> 4 == 3:
-            got += 1
-    return got
+def recv_fast(flood, port, topic, client_id, count):
+    reader = subprocess.Popen(
+        [flood, 'recv', '127.0.0.1', str(port), topic, client_id, str(count)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    ready = reader.stdout.readline()
+    if not ready.startswith('recv ready'):
+        reader.kill()
+        reader.communicate()
+        raise AssertionError('fast receiver did not subscribe: %r' % ready)
+    return reader
 
 
-def slow_consumer_isolated(binary):
+def finish_fast(reader, count, label, broker):
+    try:
+        out, err = reader.communicate(timeout=90)
+    except subprocess.TimeoutExpired:
+        reader.kill()
+        out, err = reader.communicate()
+        raise AssertionError('%s receiver timed out: %s %s\n%s' % (
+            label, out, err, broker.tail()))
+    match = re.search(r'recv count=(\d+)', out)
+    received = int(match.group(1)) if match else 0
+    if reader.returncode != 0 or received != count:
+        raise AssertionError('%s got %d / %d stderr %s\n%s' % (
+            label, received, count, err, broker.tail()))
+    return received
+
+
+def slow_consumer_isolated(binary, flood):
     topic = 'pr10/fan'
     # 1 字节能全部躺进 SO_SNDBUF，发送耗时是 0。载荷总量必须大于发送缓冲。
+    # 快订阅者用缓冲读，避免逐包解析在 CI 上落后，把连接拖进 5s 发送超时。
     count = 100000
     payload = b'x' * 128
     fast_only = Broker(binary, 2, 60, 10, monitor=True, log_level='error')
+    reader = None
     try:
-        reader = Client(fast_only.port)
-        connect(reader, 'pr10-fast-only', 5, 60)
-        subscribe(reader, topic, 5, qos=0)
+        reader = recv_fast(flood, fast_only.port, topic, 'pr10-fast-only', count)
         publisher = Client(fast_only.port)
         connect(publisher, 'pr10-q0-base', 5, 60)
-        done = threading.Event()
-        box = {}
-
-        def collect():
-            box['n'] = count_qos0(reader, count, done)
-
-        thread = threading.Thread(target=collect)
-        thread.start()
         snd = publisher.sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
         if count * len(payload) <= snd:
             raise AssertionError('payload %d does not exceed SO_SNDBUF %d' % (
                 count * len(payload), snd))
         baseline = send_qos0(publisher, topic, payload, count, 5)
-        done.set()
-        thread.join(timeout=90)
-        received = box.get('n', 0)
+        received = finish_fast(reader, count, 'fast-only', fast_only)
+        reader = None
         if received != count:
             raise AssertionError('fast-only received %d / %d in %.3fs\n%s' % (
                 received, count, baseline, fast_only.tail()))
     finally:
+        if reader is not None:
+            reader.kill()
+            reader.communicate()
         fast_only.close()
 
     broker = Broker(binary, 2, 60, 10, monitor=True, log_level='error')
+    reader = None
     try:
         slow = Client(broker.port, rcvbuf=4096)
         connect(slow, 'pr10-slow', 5, 60)
         subscribe(slow, topic, 5, qos=0)
-        fast = Client(broker.port)
-        connect(fast, 'pr10-fast', 5, 60)
-        subscribe(fast, topic, 5, qos=0)
+        reader = recv_fast(flood, broker.port, topic, 'pr10-fast', count)
         publisher = Client(broker.port)
         connect(publisher, 'pr10-q0-pub', 5, 60)
-        done = threading.Event()
-        box = {}
-
-        def collect():
-            box['n'] = count_qos0(fast, count, done)
-
-        thread = threading.Thread(target=collect)
-        thread.start()
         elapsed = send_qos0(publisher, topic, payload, count, 5)
-        done.set()
-        thread.join(timeout=90)
-        received = box.get('n', 0)
+        received = finish_fast(reader, count, 'fast consumer', broker)
+        reader = None
         rejects = broker.wait_counter('publish_target_rejects', 1, timeout=8)
         print('slow isolated baseline=%.3fs mixed=%.3fs fast=%d rejects=%s' % (
             baseline, elapsed, received, rejects), flush=True)
-        if received != count:
-            raise AssertionError('fast consumer got %d / %d\n%s' % (received, count, broker.tail()))
         if elapsed >= baseline * 1.5:
             raise AssertionError('publisher took %.3fs, fast-only %.3fs\n%s' % (
                 elapsed, baseline, broker.tail()))
     finally:
+        if reader is not None:
+            reader.kill()
+            reader.communicate()
         broker.close()
 
 
@@ -389,7 +383,7 @@ def main():
     if not os.path.isfile(args.flood):
         raise SystemExit('flooder binary not found')
     qos1_success_means_delivered(args.broker, args.flood)
-    slow_consumer_isolated(args.broker)
+    slow_consumer_isolated(args.broker, args.flood)
     backpressure_engages_without_loss(args.broker, args.flood)
     stall_clears_after_drain(args.broker, args.flood)
     no_hol_across_clients(args.broker, args.flood)

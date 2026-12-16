@@ -151,12 +151,16 @@ void MQTTProtocolHandler::note_queue_stall(void* arg)
     const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
                                .count();
+    budget->send_blocked.store(1, std::memory_order_release);
     budget->last_stall_ms.store(now_ms, std::memory_order_release);
   }
 }
 
 MQTTProtocolHandler::~MQTTProtocolHandler()
 {
+  if (queue_budget_) {
+    queue_budget_->send_blocked.store(0, std::memory_order_release);
+  }
   if (socket_) {
     socket_->set_send_block_hook(NULL, NULL);
   }
@@ -2053,6 +2057,8 @@ int MQTTProtocolHandler::send_parts_with_lock(const uint8_t* head, size_t head_s
                                              static_cast<int>(body_size));
       const bool blocked = socket_->take_send_blocked();
       if (queue_budget_) {
+        // send 已经返回。等待中的标志先放下，成功与否再决定时间戳。
+        queue_budget_->send_blocked.store(0, std::memory_order_release);
         if (result == 0) {
           // 字节已经进内核缓冲。等待过程中打上的 stall 到此为止，健康订阅者恢复背压。
           int64_t last = queue_budget_->last_stall_ms.load(std::memory_order_acquire);

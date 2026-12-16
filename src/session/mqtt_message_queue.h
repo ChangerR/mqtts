@@ -20,7 +20,9 @@ struct SessionQueueBudget
 {
   std::atomic<uint32_t> queued;
   std::atomic<int64_t> last_stall_ms;
-  SessionQueueBudget() : queued(0), last_stall_ms(0) {}
+  // 一次 send 已经进了 EAGAIN 等待、还没返回。发布线程读它，避免 100ms 窗口在同一次等待里过期。
+  std::atomic<int> send_blocked;
+  SessionQueueBudget() : queued(0), last_stall_ms(0), send_blocked(0) {}
 };
 
 /**
