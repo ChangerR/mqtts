@@ -21,6 +21,14 @@
 const int MQTTSocket::kGracefulDrainMs = 500;
 const size_t MQTTSocket::kGracefulDrainBytes = 1024 * 1024;
 
+void MQTTSocket::mark_send_blocked()
+{
+  send_blocked_ = true;
+  if (send_block_hook_ != NULL) {
+    send_block_hook_(send_block_arg_);
+  }
+}
+
 int MQTTSocket::listen(const char* ip, int port, bool reuse, int backlog)
 {
   int ret = MQ_SUCCESS;
@@ -205,7 +213,7 @@ int MQTTSocket::send(const uint8_t* buf, int len, int timeout_ms)
         if (errno == EINTR)
           continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-          send_blocked_ = true;
+          mark_send_blocked();
           // libco permits one epoll waiter per descriptor. The receive
           // coroutine may already be waiting on fd_; a second registration
           // can lose the write wakeup and stall until its timeout. A duplicate
@@ -215,11 +223,12 @@ int MQTTSocket::send(const uint8_t* buf, int len, int timeout_ms)
           auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                                deadline - std::chrono::steady_clock::now())
                                .count();
+          // 50ms 一片，保证 100ms 的 stall 窗口在等待期间不会过期。
           int ready =
               write_poll < 0
                   ? -1
                   : mqtt::runtime::current_runtime().wait_writable(
-                        write_poll, int(std::max<int64_t>(1, std::min<int64_t>(100, remaining))));
+                        write_poll, int(std::max<int64_t>(1, std::min<int64_t>(50, remaining))));
           if (write_poll >= 0)
             ::close(write_poll);
           if (ready < 0) {
@@ -302,7 +311,7 @@ int MQTTSocket::send_parts(const uint8_t* head, int head_len, const uint8_t* bod
       if (errno == EINTR)
         continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        send_blocked_ = true;
+        mark_send_blocked();
         int write_poll = static_cast<int>(::syscall(SYS_fcntl, fd_, F_DUPFD_CLOEXEC, 0));
         auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                              deadline - std::chrono::steady_clock::now())
@@ -311,7 +320,7 @@ int MQTTSocket::send_parts(const uint8_t* head, int head_len, const uint8_t* bod
             write_poll < 0
                 ? -1
                 : mqtt::runtime::current_runtime().wait_writable(
-                      write_poll, int(std::max<int64_t>(1, std::min<int64_t>(100, remaining))));
+                      write_poll, int(std::max<int64_t>(1, std::min<int64_t>(50, remaining))));
         if (write_poll >= 0)
           ::close(write_poll);
         if (ready < 0) {

@@ -144,8 +144,22 @@ MQTTProtocolHandler::MQTTProtocolHandler(MQTTAllocator* allocator)
   }
 }
 
+void MQTTProtocolHandler::note_queue_stall(void* arg)
+{
+  SessionQueueBudget* budget = static_cast<SessionQueueBudget*>(arg);
+  if (budget != NULL) {
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    budget->last_stall_ms.store(now_ms, std::memory_order_release);
+  }
+}
+
 MQTTProtocolHandler::~MQTTProtocolHandler()
 {
+  if (socket_) {
+    socket_->set_send_block_hook(NULL, NULL);
+  }
   // Final cleanup - unregister from session manager if still connected (failsafe)
   cleanup_session_registration("in destructor");
 
@@ -2037,11 +2051,22 @@ int MQTTProtocolHandler::send_parts_with_lock(const uint8_t* head, size_t head_s
       // 成功获取锁，执行发送操作
       const int result = socket_->send_parts(head, static_cast<int>(head_size), body,
                                              static_cast<int>(body_size));
-      if (socket_->take_send_blocked() && queue_budget_) {
-        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                   std::chrono::steady_clock::now().time_since_epoch())
-                                   .count();
-        queue_budget_->last_stall_ms.store(now_ms, std::memory_order_release);
+      const bool blocked = socket_->take_send_blocked();
+      if (queue_budget_) {
+        if (result == 0) {
+          // 字节已经进内核缓冲。等待过程中打上的 stall 到此为止，健康订阅者恢复背压。
+          int64_t last = queue_budget_->last_stall_ms.load(std::memory_order_acquire);
+          if (last != 0) {
+            queue_budget_->last_stall_ms.compare_exchange_strong(
+                last, static_cast<int64_t>(0), std::memory_order_release,
+                std::memory_order_relaxed);
+          }
+        } else if (blocked) {
+          const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count();
+          queue_budget_->last_stall_ms.store(now_ms, std::memory_order_release);
+        }
       }
 
       // 释放锁并通知等待的协程

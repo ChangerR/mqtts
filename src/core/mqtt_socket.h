@@ -16,6 +16,8 @@ class MQTTSocket
         connected_(fd >= 0),
         graceful_close_pending_(false),
         send_blocked_(false),
+        send_block_hook_(NULL),
+        send_block_arg_(NULL),
         buffered_unread_(0),
         peer_port_(0)
   {
@@ -52,6 +54,12 @@ class MQTTSocket
     const bool blocked = send_blocked_;
     send_blocked_ = false;
     return blocked;
+  }
+  // 每次准备为 EAGAIN 让出前调用。用来在写还没返回时就通知会话配额。
+  void set_send_block_hook(void (*hook)(void*), void* arg)
+  {
+    send_block_hook_ = hook;
+    send_block_arg_ = arg;
   }
   int recv(char* buf, int& len);
   // deadline_ms 是 steady_clock 的绝对毫秒。小于 0 表示一直等到有数据或对端关闭。
@@ -94,10 +102,13 @@ class MQTTSocket
   // 仅属主线程访问。
   bool graceful_close_pending_;
   bool send_blocked_;
+  void (*send_block_hook_)(void*);
+  void* send_block_arg_;
   size_t buffered_unread_;
   std::string peer_addr_;
   int peer_port_;
 
   int check_socket_error();
   bool update_peer_info();
+  void mark_send_blocked();
 };

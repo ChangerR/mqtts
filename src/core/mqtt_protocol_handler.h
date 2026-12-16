@@ -99,6 +99,10 @@ class MQTTProtocolHandler
   void set_queue_budget(const std::shared_ptr<SessionQueueBudget>& budget)
   {
     queue_budget_ = budget;
+    if (socket_) {
+      socket_->set_send_block_hook(budget ? &MQTTProtocolHandler::note_queue_stall : NULL,
+                                   budget.get());
+    }
   }
 
   void set_connection_established(std::chrono::steady_clock::time_point when)
@@ -282,6 +286,7 @@ class MQTTProtocolHandler
   // Session manager
   GlobalSessionManager* session_manager_;
   std::shared_ptr<SessionQueueBudget> queue_budget_;
+  static void note_queue_stall(void* budget);
 
   // Authentication manager
   auth::AuthManager* auth_manager_;

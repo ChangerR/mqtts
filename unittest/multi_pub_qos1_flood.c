@@ -481,6 +481,20 @@ static unsigned long read_publishes(int fd, unsigned long expected)
   return got;
 }
 
+struct drain_job
+{
+  int fd;
+  unsigned long expected;
+  unsigned long got;
+};
+
+static void* drain_thread(void* arg)
+{
+  struct drain_job* job = arg;
+  job->got = read_publishes(job->fd, job->expected);
+  return NULL;
+}
+
 /* 先停读 250ms 触发一次 EAGAIN，排空 warmup 条，静置 1.8s，再全速读 burst 条。 */
 static int run_stall_recover(int argc, char** argv)
 {
@@ -499,7 +513,7 @@ static int run_stall_recover(int argc, char** argv)
     return 1;
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-  int bufsz = 1 << 20;
+  int bufsz = 4 << 20;
   setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof(addr));
@@ -522,13 +536,24 @@ static int run_stall_recover(int argc, char** argv)
     return 1;
   }
   usleep(1800000);
+  /* 先堵住在 read 上，再放开发布端，避免慢启动窗口里没人读。 */
+  struct drain_job job;
+  job.fd = fd;
+  job.expected = burst;
+  job.got = 0;
+  pthread_t reader;
+  if (pthread_create(&reader, NULL, drain_thread, &job) != 0) {
+    close(fd);
+    return 1;
+  }
+  usleep(20000);
   printf("burst ready\n");
   fflush(stdout);
-  unsigned long got = read_publishes(fd, burst);
-  printf("recv count=%lu\n", got);
+  pthread_join(reader, NULL);
+  printf("recv count=%lu\n", job.got);
   fflush(stdout);
   close(fd);
-  return got == burst ? 0 : 1;
+  return job.got == burst ? 0 : 1;
 }
 
 static int run_recv(int argc, char** argv)

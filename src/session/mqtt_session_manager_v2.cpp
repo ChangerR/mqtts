@@ -226,16 +226,12 @@ int64_t steady_ms_at(std::chrono::steady_clock::time_point when)
   return std::chrono::duration_cast<std::chrono::milliseconds>(when.time_since_epoch()).count();
 }
 
-bool budget_is_stalled(const SessionQueueBudget& budget, int64_t now_ms, uint32_t session_low)
+bool budget_is_stalled(const SessionQueueBudget& budget, int64_t now_ms, uint32_t)
 {
+  // 规划 14.4：只有最近一次写阻塞落在 100ms 内才算慢消费者。
+  // 不能把「积压仍高于低水位」算进去。那样发布端不再等，队列降不到低水位，一次 EAGAIN 就会把背压关掉。
   const int64_t last = budget.last_stall_ms.load(std::memory_order_acquire);
-  bool stalled = false;
-  if (last != 0) {
-    // 100ms 内刚写阻塞，或者积压还没回到低水位，都算慢消费者，发布者不再等。
-    stalled = (now_ms - last) < kStallWindowMs ||
-              budget.queued.load(std::memory_order_relaxed) > session_low;
-  }
-  return stalled;
+  return last != 0 && (now_ms - last) < kStallWindowMs;
 }
 
 void release_pending_quota(PendingMessageInfo* message)
