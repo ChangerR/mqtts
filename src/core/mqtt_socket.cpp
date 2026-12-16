@@ -72,66 +72,89 @@ int MQTTSocket::listen(const char* ip, int port, bool reuse, int backlog)
   return ret;
 }
 
-int MQTTSocket::accept(MQTTSocket*& client)
+int MQTTSocket::accept_raw(int& fd, struct sockaddr_in& addr, socklen_t& len)
 {
-  client = nullptr;
   int ret = MQ_SUCCESS;
-  struct sockaddr_in addr;
-
-  while (true) {
+  bool accepted = false;
+  fd = -1;
+  while (!accepted && MQ_SUCC(ret)) {
     // accept() writes the actual address length back into len. Reset it every
-    // iteration, including after a discarded connection, or later accepts can
-    // get a truncated endpoint.
-    socklen_t len = sizeof(addr);
-    int fd = mqtt::runtime::current_runtime().accept(fd_, (struct sockaddr*)&addr, &len);
-
-    if (fd < 0) {
+    // iteration, including after EINTR, or a later accept can see a truncated endpoint.
+    len = sizeof(addr);
+    const int new_fd = mqtt::runtime::current_runtime().accept(fd_, (struct sockaddr*)&addr, &len);
+    if (new_fd < 0) {
       if (errno == EINTR) {
-        // System call was interrupted, try again
         continue;
-      }
-      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
         ret = MQ_ERR_SOCKET_ACCEPT_WOULDBLOCK;
       } else {
         LOG_ERROR("Failed to accept connection - {}", strerror(errno));
         ret = MQ_ERR_SOCKET_ACCEPT;
       }
-      break;
     } else {
-      // Use root allocator for client socket
-      MQTTAllocator* root = MQ_MEM_MANAGER.get_root_allocator();
-      if (!root) {
-        LOG_ERROR("Failed to get root allocator");
-        ret = MQ_ERR_SOCKET_ALLOC;
-        ::close(fd);
-        break;
-      }
-
-      client = (MQTTSocket*)root->allocate(sizeof(MQTTSocket));
-      if (MQ_ISNULL(client)) {
-        LOG_ERROR("Failed to allocate socket client");
-        ret = MQ_ERR_SOCKET_ALLOC;
-        ::close(fd);
-        break;
-      }
-
-      new (client) MQTTSocket(fd);
-      client->connected_ = true;
-      if (!client->set_peer_endpoint(reinterpret_cast<struct sockaddr*>(&addr), len)) {
-        // Discard this connection without stopping the listener or registering
-        // an allocator under an unknown endpoint.
-        client->~MQTTSocket();
-        root->deallocate(client, sizeof(MQTTSocket));
-        client = nullptr;
-        continue;
-      }
-      client->set_nonblocking(true);
-      LOG_DEBUG("Accepted new connection from {}:{}", client->get_peer_addr(),
-                client->get_peer_port());
-      break;
+      fd = new_fd;
+      accepted = true;
     }
   }
+  return ret;
+}
 
+int MQTTSocket::adopt_accepted(int fd, const struct sockaddr_in& addr, socklen_t len,
+                               MQTTSocket*& client)
+{
+  int ret = MQ_SUCCESS;
+  MQTTAllocator* root = NULL;
+  client = NULL;
+  if (fd < 0) {
+    ret = MQ_ERR_INVALID_ARGS;
+  } else if (MQ_ISNULL(root = MQ_MEM_MANAGER.get_root_allocator())) {
+    LOG_ERROR("Failed to get root allocator");
+    ::close(fd);
+    ret = MQ_ERR_SOCKET_ALLOC;
+  } else if (MQ_ISNULL(client = (MQTTSocket*)root->allocate(sizeof(MQTTSocket)))) {
+    LOG_ERROR("Failed to allocate socket client");
+    ::close(fd);
+    ret = MQ_ERR_SOCKET_ALLOC;
+  } else {
+    new (client) MQTTSocket(fd);
+    client->connected_ = true;
+    if (!client->set_peer_endpoint(reinterpret_cast<const struct sockaddr*>(&addr), len)) {
+      client->~MQTTSocket();
+      root->deallocate(client, sizeof(MQTTSocket));
+      client = NULL;
+      ret = MQ_ERR_SOCKET;
+    } else {
+      client->set_nonblocking(true);
+    }
+  }
+  return ret;
+}
+
+int MQTTSocket::accept(MQTTSocket*& client)
+{
+  int ret = MQ_SUCCESS;
+  bool done = false;
+  client = NULL;
+  while (!done && MQ_SUCC(ret)) {
+    int fd = -1;
+    struct sockaddr_in addr;
+    socklen_t len = 0;
+    if (MQ_FAIL(accept_raw(fd, addr, len))) {
+      done = true;
+    } else if (MQ_FAIL(adopt_accepted(fd, addr, len, client))) {
+      if (ret == MQ_ERR_SOCKET_ALLOC || ret == MQ_ERR_INVALID_ARGS) {
+        done = true;
+      } else {
+        // Unknown endpoint: the fd is already closed. Take the next connection.
+        ret = MQ_SUCCESS;
+        client = NULL;
+      }
+    } else {
+      done = true;
+      LOG_DEBUG("Accepted new connection from {}:{}", client->get_peer_addr(),
+                client->get_peer_port());
+    }
+  }
   return ret;
 }
 
@@ -488,7 +511,10 @@ int MQTTSocket::drain_and_close(int max_wait_ms, size_t max_bytes)
     ret = close();
   } else {
     char buf[4096];
-    size_t drained = 0;
+    // 判定包过大时，读缓冲里已经取走的未解析字节不在套接字上。它们一样会被丢掉，
+    // 和之后才到达、从套接字排空的字节加在一起。只算第一次读到的数据过不了整包阈值。
+    size_t drained = buffered_unread_;
+    buffered_unread_ = 0;
     const int bounded_ms = max_wait_ms > 0 ? max_wait_ms : 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(bounded_ms);
     while (true) {

@@ -496,6 +496,8 @@ def drain_waits_for_later_bytes(binary):
                 drained = int(match.group(1))
                 break
             time.sleep(0.02)
+        # 已在读缓冲里的前缀也算进 Drained。阈值仍是整包去掉 4 字节头，
+        # 所以 50ms 之后才发出的那一段必须被排空；只排掉第一次读到的数据过不了。
         unread = len(publish_packet) - 4
         if drained is None or drained < unread:
             raise AssertionError('pr7-later drain %s, want %s\n%s' % (

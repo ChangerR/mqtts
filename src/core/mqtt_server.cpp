@@ -1,5 +1,6 @@
 #include "mqtt_server.h"
 #include <arpa/inet.h>
+#include <unistd.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -17,6 +18,10 @@
 using namespace mqtt;
 
 namespace {
+static const int kAcceptBatchMax = 64;
+static const int kAcceptLimitBackoffMs = 100;
+static const int kHandoffWaitMs = 100;
+
 static std::string to_fixed_base62(uint64_t value, size_t width)
 {
   static const char kAlphabet[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -49,30 +54,43 @@ static uint32_t encode_client_ip(const std::string& ip)
   return ret;
 }
 
-// Client tasks belong to the thread that accepted them: every worker thread runs
-// its own accept coroutine and event loop, and a libco coroutine may only be
-// reclaimed by its owning thread.
+// Client tasks belong to the thread that adopted them. A libco coroutine may
+// only be reclaimed by that thread.
 static std::vector<mqtt::runtime::TaskHandle>& thread_client_tasks()
 {
   static thread_local std::vector<mqtt::runtime::TaskHandle> tasks;
   return tasks;
 }
 
+static size_t& finished_client_task_count()
+{
+  static thread_local size_t count = 0;
+  return count;
+}
+
+static void note_client_task_finished()
+{
+  ++finished_client_task_count();
+}
+
 static void release_finished_client_tasks()
 {
-  std::vector<mqtt::runtime::TaskHandle>& tasks = thread_client_tasks();
-  size_t kept = 0;
-  for (size_t i = 0; i < tasks.size(); ++i) {
-    if (tasks[i].is_finished()) {
-      tasks[i].release();
-    } else {
-      if (kept != i) {
-        tasks[kept] = std::move(tasks[i]);
+  if (finished_client_task_count() > 0) {
+    std::vector<mqtt::runtime::TaskHandle>& tasks = thread_client_tasks();
+    size_t kept = 0;
+    for (size_t i = 0; i < tasks.size(); ++i) {
+      if (tasks[i].is_finished()) {
+        tasks[i].release();
+      } else {
+        if (kept != i) {
+          tasks[kept] = std::move(tasks[i]);
+        }
+        ++kept;
       }
-      ++kept;
     }
+    tasks.resize(kept);
+    finished_client_task_count() = 0;
   }
-  tasks.resize(kept);
 }
 
 static std::string make_client_allocator_id(const std::string& ip, int port)
@@ -167,34 +185,65 @@ int MQTTServer::remove_connection()
   return ret;
 }
 
+void MQTTServer::destroy_server_socket()
+{
+  if (MQ_NOT_NULL(server_socket_)) {
+    server_socket_->close();
+    MQTTAllocator* root = MQ_MEM_MANAGER.get_root_allocator();
+    server_socket_->~MQTTSocket();
+    if (MQ_NOT_NULL(root)) {
+      root->deallocate(server_socket_, sizeof(MQTTSocket));
+    }
+    server_socket_ = NULL;
+  }
+}
+
 int MQTTServer::start()
 {
   int ret = MQ_SUCCESS;
   if (running_) {
     LOG_WARN("Server is already running");
-    ret = MQ_SUCCESS;
+  } else if (MQ_FAIL(MQTTSocket::create_tcp_socket(server_socket_))) {
+    LOG_ERROR("Failed to create server socket for {}:{}", host_, port_);
+    ret = MQ_ERR_SOCKET;
+  } else if (MQ_FAIL(server_socket_->listen(host_.c_str(), port_, true, server_config_.backlog))) {
+    LOG_ERROR("Failed to start listening on {}:{}", host_, port_);
+    destroy_server_socket();
+    ret = MQ_ERR_SOCKET;
   } else {
-    // Create server socket
-    if (MQ_FAIL(MQTTSocket::create_tcp_socket(server_socket_))) {
-      LOG_ERROR("Failed to create server socket for {}:{}", host_, port_);
-      ret = MQ_ERR_SOCKET;
-    } else {
-      // Start listening - 使用配置中的backlog参数
-      if (MQ_FAIL(server_socket_->listen(host_.c_str(), port_, true, server_config_.backlog))) {
-        LOG_ERROR("Failed to start listening on {}:{}", host_, port_);
-        MQTTAllocator* root = MQ_MEM_MANAGER.get_root_allocator();
-        if (MQ_NOT_NULL(server_socket_)) {
-          server_socket_->~MQTTSocket();  // Call destructor explicitly
-          root->deallocate(server_socket_, sizeof(MQTTSocket));
-          server_socket_ = NULL;
-        }
-        ret = MQ_ERR_SOCKET;
-      } else {
-        running_ = true;
-        LOG_INFO("MQTT Server initialized on {}:{} (max_connections: {}, backlog: {})", host_,
-                 port_, server_config_.max_connections, server_config_.backlog);
-        ret = MQ_SUCCESS;
+    int workers = server_config_.thread_count;
+    if (workers < 1) {
+      workers = 1;
+    }
+    mailboxes_.clear();
+    handoff_args_.clear();
+    mailboxes_.reserve(static_cast<size_t>(workers));
+    handoff_args_.resize(static_cast<size_t>(workers));
+    for (int i = 0; i < workers; ++i) {
+      if (MQ_FAIL(ret)) {
+        break;
       }
+      AcceptMailbox* mailbox = new (std::nothrow) AcceptMailbox();
+      if (MQ_ISNULL(mailbox)) {
+        LOG_ERROR("Failed to allocate accept mailbox {}", i);
+        ret = MQ_ERR_MEMORY_ALLOC;
+      } else {
+        std::unique_ptr<AcceptMailbox> owned(mailbox);
+        if (MQ_FAIL(owned->init())) {
+          LOG_ERROR("Failed to init accept mailbox {}", i);
+        } else {
+          mailboxes_.push_back(std::move(owned));
+        }
+      }
+    }
+    if (MQ_FAIL(ret)) {
+      mailboxes_.clear();
+      handoff_args_.clear();
+      destroy_server_socket();
+    } else {
+      running_ = true;
+      LOG_INFO("MQTT Server initialized on {}:{} (max_connections: {}, backlog: {})", host_, port_,
+               server_config_.max_connections, server_config_.backlog);
     }
   }
   return ret;
@@ -202,19 +251,42 @@ int MQTTServer::start()
 
 void MQTTServer::run()
 {
+  mqtt::runtime::TaskHandle handoff_task;
+  mqtt::runtime::TaskHandle accept_task;
+  uint32_t slot = 0;
+  bool have_slot = false;
   if (!running_) {
     LOG_WARN("Server is not running");
   } else {
-    mqtt::runtime::TaskHandle accept_task =
-        mqtt::runtime::current_runtime().spawn(accept_routine, this);
-    if (!accept_task.is_valid()) {
-      LOG_ERROR("Failed to create accept task");
+    slot = accept_slot_next_.fetch_add(1, std::memory_order_relaxed);
+    if (slot >= mailboxes_.size() || slot >= handoff_args_.size()) {
+      LOG_ERROR("Accept slot {} has no mailbox ({})", slot, mailboxes_.size());
     } else {
-      LOG_INFO("MQTT Server running on {}:{}", host_, port_);
-      // Use eventloop with callback for pending message processing
-      mqtt::runtime::current_runtime().run_event_loop(eventloop_callback, this);
-      thread_client_tasks().clear();
+      have_slot = true;
+      handoff_args_[slot].server = this;
+      handoff_args_[slot].slot = slot;
+      handoff_task = mqtt::runtime::current_runtime().spawn(handoff_routine, &handoff_args_[slot]);
+      if (!handoff_task.is_valid()) {
+        LOG_ERROR("Failed to create handoff task for slot {}", slot);
+      } else {
+        active_slots_.fetch_add(1, std::memory_order_release);
+        if (0 == slot) {
+          accept_task = mqtt::runtime::current_runtime().spawn(accept_routine, this);
+          if (!accept_task.is_valid()) {
+            LOG_ERROR("Failed to create accept task");
+          }
+        }
+      }
     }
+    LOG_INFO("MQTT Server running on {}:{}", host_, port_);
+    mqtt::runtime::current_runtime().run_event_loop(eventloop_callback, this);
+    if (have_slot) {
+      const int closed = mailboxes_[slot]->close_all();
+      for (int i = 0; i < closed; ++i) {
+        remove_connection();
+      }
+    }
+    thread_client_tasks().clear();
   }
 }
 
@@ -223,136 +295,278 @@ void MQTTServer::stop()
   if (running_) {
     LOG_INFO("Stopping MQTT Server on {}:{}", host_, port_);
     running_ = false;
-    if (MQ_NOT_NULL(server_socket_)) {
-      server_socket_->close();
-      MQTTAllocator* root = MQ_MEM_MANAGER.get_root_allocator();
-      server_socket_->~MQTTSocket();  // Call destructor explicitly
-      root->deallocate(server_socket_, sizeof(MQTTSocket));
-      server_socket_ = NULL;
-    }
+    destroy_server_socket();
     LOG_INFO("MQTT Server stopped");
   }
 }
 
-void* MQTTServer::accept_routine(void* arg)
+AcceptMailbox::AcceptMailbox() {}
+
+AcceptMailbox::~AcceptMailbox()
 {
-  MQTTServer* server = (MQTTServer*)arg;
-  MQTTSocket* client = NULL;
+  (void)close_all();
+}
+
+int AcceptMailbox::init()
+{
   int ret = MQ_SUCCESS;
-  if (MQ_ISNULL(server->server_socket_)) {
-    LOG_ERROR("Server socket is NULL");
+  if (MQ_FAIL(notifier_.init())) {
+    LOG_ERROR("Failed to init accept mailbox notifier");
+  }
+  return ret;
+}
+
+int AcceptMailbox::push(const PendingAccept& item)
+{
+  int ret = MQ_SUCCESS;
+  try {
+    std::lock_guard<std::mutex> guard(mutex_);
+    items_.push_back(item);
+  } catch (const std::bad_alloc&) {
+    ret = MQ_ERR_MEMORY_ALLOC;
+  }
+  return ret;
+}
+
+void AcceptMailbox::take_all(std::vector<PendingAccept>& out)
+{
+  std::lock_guard<std::mutex> guard(mutex_);
+  out.swap(items_);
+}
+
+int AcceptMailbox::wait(int timeout_ms)
+{
+  int ret = notifier_.wait(timeout_ms);
+  return ret;
+}
+
+int AcceptMailbox::notify()
+{
+  int ret = notifier_.notify();
+  return ret;
+}
+
+int AcceptMailbox::close_all()
+{
+  int closed = 0;
+  std::vector<PendingAccept> leftover;
+  take_all(leftover);
+  for (size_t i = 0; i < leftover.size(); ++i) {
+    if (leftover[i].fd >= 0) {
+      ::close(leftover[i].fd);
+      leftover[i].fd = -1;
+      ++closed;
+    }
+  }
+  return closed;
+}
+
+int MQTTServer::spawn_client(MQTTSocket* client)
+{
+  int ret = MQ_SUCCESS;
+  MQTTAllocator* root = MQ_MEM_MANAGER.get_root_allocator();
+  MQTTAllocator* client_allocator = NULL;
+  ClientContext* ctx = NULL;
+  std::string client_id;
+  if (MQ_ISNULL(client)) {
+    ret = MQ_ERR_INVALID_ARGS;
+  } else if (MQ_ISNULL(root)) {
+    LOG_ERROR("Failed to get root allocator");
+    client->close();
+    ret = MQ_ERR_SOCKET_ALLOC;
   } else {
-    LOG_INFO("Accept routine started, running: {}", server->running_);
-    const int configured_workers = server->server_config_.thread_count;
-    const int workers = configured_workers > 1 ? configured_workers : 1;
-    const uint32_t slot = server->accept_slot_next_.fetch_add(1, std::memory_order_relaxed);
-    while (server->running_ && MQ_SUCC(ret)) {
-      if (workers > 1 && (server->accept_turn_.load(std::memory_order_relaxed) %
-                          static_cast<uint64_t>(workers)) != slot) {
-        // 不在监听 fd 上等待，避免和当前轮次的线程一起被 epoll 唤醒后再抢走连接。
-        mqtt::runtime::current_runtime().wait(-1, 0, 1);
-        continue;
-      }
-      // 检查连接数限制
-      if (!server->can_accept_connection()) {
-        // accept_routine 跑在每个工作线程上，节流状态必须跨线程共享。
-        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                   std::chrono::steady_clock::now().time_since_epoch())
-                                   .count();
-        static std::atomic<int64_t> last_warn_ms(0);
-        int64_t previous_ms = last_warn_ms.load(std::memory_order_relaxed);
-        if (now_ms - previous_ms >= 1000 &&
-            last_warn_ms.compare_exchange_strong(previous_ms, now_ms, std::memory_order_relaxed)) {
-          LOG_WARN("达到最大连接数限制 ({}), 等待连接释放", server->server_config_.max_connections);
-        }
-        // 等待一段时间后继续检查
-        mqtt::runtime::current_runtime().wait_readable(server->server_socket_->get_fd(), 1000);
-        continue;
-      }
+    client_id = make_client_allocator_id(client->get_peer_addr(), client->get_peer_port());
+    client_allocator = root->create_child(client_id.c_str(), MQTTMemoryTag::MEM_TAG_CLIENT,
+                                          memory_config_.client_max_size);
+    if (MQ_ISNULL(client_allocator)) {
+      LOG_ERROR("Failed to create client allocator {}", client_id);
+      client->~MQTTSocket();
+      root->deallocate(client, sizeof(MQTTSocket));
+      client = NULL;
+      ret = MQ_ERR_MEMORY_ALLOC;
+    }
+  }
 
-      mqtt::runtime::current_runtime().wait_readable(server->server_socket_->get_fd(), 1000);
-      // Check if socket is still valid
-      if (!server->server_socket_->is_connected()) {
-        LOG_WARN("Server socket disconnected");
-        ret = MQ_ERR_SOCKET;
-        break;
-      }
-      ret = server->server_socket_->accept(client);
-      if (MQ_FAIL(ret)) {
-        if (ret == MQ_ERR_SOCKET_ACCEPT_WOULDBLOCK) {
-          ret = MQ_SUCCESS;
-          continue;
-        }
-        LOG_ERROR("Failed to accept connection");
-        break;
-      }
-      if (MQ_ISNULL(client)) {
-        continue;
-      }
-      if (workers > 1) {
-        server->accept_turn_.fetch_add(1, std::memory_order_relaxed);
-      }
-
-      // Create client-specific allocator with a memory limit
-      std::string client_id =
-          make_client_allocator_id(client->get_peer_addr(), client->get_peer_port());
-      MQTTAllocator* root = MQ_MEM_MANAGER.get_root_allocator();
-      MQTTAllocator* client_allocator = root->create_child(
-          client_id.c_str(), MQTTMemoryTag::MEM_TAG_CLIENT, server->memory_config_.client_max_size);
-      if (MQ_ISNULL(client_allocator)) {
-        LOG_ERROR("Failed to create client allocator {}", client_id);
-        if (MQ_NOT_NULL(client)) {
-          client->~MQTTSocket();  // Call destructor explicitly
-          root->deallocate(client, sizeof(MQTTSocket));
-        }
-        continue;
-      }
-
-      // 增加连接计数
-      server->add_connection();
-
-      LOG_DEBUG("Accepted new connection from {}:{}", client->get_peer_addr(),
-                client->get_peer_port());
-
-      // Create client context using client's allocator
-      void* ctx_mem = client_allocator->allocate(sizeof(ClientContext));
-      if (MQ_ISNULL(ctx_mem)) {
-        LOG_ERROR("Failed to allocate client context");
-        root->remove_child(client_id);
-        server->remove_connection();  // 减少连接计数
-        if (MQ_NOT_NULL(client)) {
-          client->~MQTTSocket();  // Call destructor explicitly
-          root->deallocate(client, sizeof(MQTTSocket));
-        }
-        continue;
-      }
-
-      // Initialize client context using placement new
-      ClientContext* ctx = new (ctx_mem) ClientContext();
-      ctx->server = server;
+  if (MQ_SUCC(ret)) {
+    void* ctx_mem = client_allocator->allocate(sizeof(ClientContext));
+    if (MQ_ISNULL(ctx_mem)) {
+      LOG_ERROR("Failed to allocate client context");
+      root->remove_child(client_id);
+      client->~MQTTSocket();
+      root->deallocate(client, sizeof(MQTTSocket));
+      client = NULL;
+      ret = MQ_ERR_MEMORY_ALLOC;
+    } else {
+      ctx = new (ctx_mem) ClientContext();
+      ctx->server = this;
       ctx->client = client;
       ctx->client_id = client_id;
       ctx->client_ip = client->get_peer_addr();
       ctx->client_port = client->get_peer_port();
       ctx->trace_id = generate_session_trace_id(ctx->client_ip, ctx->client_port);
       ctx->allocator = client_allocator;
+    }
+  }
 
-      mqtt::runtime::TaskHandle client_task =
-          mqtt::runtime::current_runtime().spawn(client_routine, ctx);
-      if (!client_task.is_valid()) {
-        LOG_ERROR("Failed to create client task for {}:{}", ctx->client_ip, ctx->client_port);
-        if (MQ_NOT_NULL(client)) {
-          client->close();
-          client->~MQTTSocket();
-          root->deallocate(client, sizeof(MQTTSocket));
-        }
-        server->remove_connection();
-        ClientContext::destroy(ctx);
-        continue;
-      }
-
-      release_finished_client_tasks();
+  if (MQ_SUCC(ret)) {
+    LOG_DEBUG("Accepted new connection from {}:{}", client->get_peer_addr(),
+              client->get_peer_port());
+    mqtt::runtime::TaskHandle client_task =
+        mqtt::runtime::current_runtime().spawn(client_routine, ctx);
+    if (!client_task.is_valid()) {
+      LOG_ERROR("Failed to create client task for {}:{}", ctx->client_ip, ctx->client_port);
+      client->close();
+      client->~MQTTSocket();
+      root->deallocate(client, sizeof(MQTTSocket));
+      ClientContext::destroy(ctx);
+      ret = MQ_ERR_INTERNAL;
+    } else {
       thread_client_tasks().push_back(std::move(client_task));
+      release_finished_client_tasks();
+    }
+  }
+  return ret;
+}
+
+int MQTTServer::dispatch_accepted(const PendingAccept& item)
+{
+  int ret = MQ_SUCCESS;
+  uint32_t slots = active_slots_.load(std::memory_order_acquire);
+  uint32_t target = 0;
+  if (0 == slots) {
+    slots = 1;
+  }
+  target = static_cast<uint32_t>(accept_seq_.fetch_add(1, std::memory_order_relaxed) % slots);
+  if (0 == target) {
+    MQTTSocket* client = NULL;
+    ret = MQTTSocket::adopt_accepted(item.fd, item.addr, item.len, client);
+    if (MQ_SUCC(ret)) {
+      ret = spawn_client(client);
+    }
+  } else if (target >= mailboxes_.size() || MQ_ISNULL(mailboxes_[target].get())) {
+    ::close(item.fd);
+    ret = MQ_ERR_INTERNAL;
+  } else if (MQ_FAIL(mailboxes_[target]->push(item))) {
+    ::close(item.fd);
+  } else {
+    // 通知失败时交接协程仍会在下一次 wait 超时后取走 fd。
+    (void)mailboxes_[target]->notify();
+  }
+  return ret;
+}
+
+void* MQTTServer::handoff_routine(void* arg)
+{
+  HandoffArgs* args = (HandoffArgs*)arg;
+  MQTTServer* server = NULL;
+  AcceptMailbox* mailbox = NULL;
+  std::vector<PendingAccept> batch;
+  int closed = 0;
+  if (MQ_ISNULL(args) || MQ_ISNULL(args->server) || args->slot >= args->server->mailboxes_.size()) {
+    LOG_ERROR("Accept handoff started without a mailbox");
+  } else {
+    server = args->server;
+    mailbox = server->mailboxes_[args->slot].get();
+  }
+  while (MQ_NOT_NULL(server) && server->running_ && MQ_NOT_NULL(mailbox)) {
+    (void)mailbox->wait(kHandoffWaitMs);
+    batch.clear();
+    mailbox->take_all(batch);
+    for (size_t i = 0; i < batch.size(); ++i) {
+      int ret = MQ_SUCCESS;
+      MQTTSocket* client = NULL;
+      ret = MQTTSocket::adopt_accepted(batch[i].fd, batch[i].addr, batch[i].len, client);
+      if (MQ_SUCC(ret)) {
+        ret = server->spawn_client(client);
+      }
+      if (MQ_FAIL(ret)) {
+        server->remove_connection();
+      }
+    }
+    batch.clear();
+  }
+  if (MQ_NOT_NULL(mailbox) && MQ_NOT_NULL(server)) {
+    closed = mailbox->close_all();
+    for (int i = 0; i < closed; ++i) {
+      server->remove_connection();
+    }
+  }
+  return NULL;
+}
+
+void* MQTTServer::accept_routine(void* arg)
+{
+  MQTTServer* server = (MQTTServer*)arg;
+  int ret = MQ_SUCCESS;
+  if (MQ_ISNULL(server) || MQ_ISNULL(server->server_socket_)) {
+    LOG_ERROR("Server socket is NULL");
+    ret = MQ_ERR_SOCKET;
+  } else {
+    LOG_INFO("Accept routine started, running: {}", server->running_);
+  }
+
+  // seq % active_slots_ 在每个 slot 的交接协程进入 wait 之后才指向活线程。
+  while (MQ_SUCC(ret) && server->running_ &&
+         server->active_slots_.load(std::memory_order_acquire) <
+             static_cast<uint32_t>(server->mailboxes_.size())) {
+    mqtt::runtime::current_runtime().wait(-1, 0, 1);
+  }
+
+  while (MQ_SUCC(ret) && server->running_) {
+    if (MQ_ISNULL(server->server_socket_)) {
+      ret = MQ_ERR_SOCKET;
+    } else if (!server->can_accept_connection()) {
+      const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      static std::atomic<int64_t> last_warn_ms(0);
+      int64_t previous_ms = last_warn_ms.load(std::memory_order_relaxed);
+      if (now_ms - previous_ms >= 1000 &&
+          last_warn_ms.compare_exchange_strong(previous_ms, now_ms, std::memory_order_relaxed)) {
+        LOG_WARN("达到最大连接数限制 ({}), 等待连接释放", server->server_config_.max_connections);
+      }
+      // 监听 fd 上已有完成的握手时，等它可读会立刻返回并空转。
+      mqtt::runtime::current_runtime().wait(-1, 0, kAcceptLimitBackoffMs);
+    } else {
+      mqtt::runtime::current_runtime().wait_readable(server->server_socket_->get_fd(), 1000);
+      if (MQ_ISNULL(server->server_socket_) || !server->server_socket_->is_connected()) {
+        LOG_WARN("Server socket disconnected");
+        ret = MQ_ERR_SOCKET;
+      } else {
+        for (int n = 0; n < kAcceptBatchMax; ++n) {
+          int fd = -1;
+          struct sockaddr_in addr;
+          socklen_t len = 0;
+          PendingAccept item;
+          if (MQ_FAIL(ret)) {
+            break;
+          } else if (MQ_FAIL(server->server_socket_->accept_raw(fd, addr, len))) {
+            if (ret == MQ_ERR_SOCKET_ACCEPT_WOULDBLOCK) {
+              ret = MQ_SUCCESS;
+              break;
+            }
+            LOG_ERROR("Failed to accept connection");
+            if (MQ_ISNULL(server->server_socket_) || !server->server_socket_->is_connected()) {
+              ret = MQ_ERR_SOCKET;
+            } else {
+              ret = MQ_SUCCESS;
+              mqtt::runtime::current_runtime().wait(-1, 0, kAcceptLimitBackoffMs);
+              break;
+            }
+          } else if (MQ_FAIL(server->add_connection())) {
+            ::close(fd);
+            ret = MQ_SUCCESS;
+          } else {
+            item.fd = fd;
+            item.addr = addr;
+            item.len = len;
+            if (MQ_FAIL(server->dispatch_accepted(item))) {
+              server->remove_connection();
+              ret = MQ_SUCCESS;
+            }
+          }
+        }
+      }
     }
   }
   return NULL;
@@ -389,6 +603,7 @@ void* MQTTServer::client_routine(void* arg)
 
   ClientContext::destroy(ctx);
 
+  note_client_task_finished();
   return NULL;
 }
 
@@ -533,6 +748,11 @@ void MQTTServer::handle_client(ClientContext* ctx)
                    ret);
         }
       }
+    }
+
+    // 读缓冲里的未解析字节已经离开套接字。排空只 recv 得到后面的字节，两边都要计入。
+    if (MQ_NOT_NULL(ctx->client) && ctx->client->graceful_close_pending()) {
+      ctx->client->account_buffered_unread(handler->unread_buffered_bytes());
     }
 
     // Cleanup

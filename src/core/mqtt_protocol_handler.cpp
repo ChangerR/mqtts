@@ -170,6 +170,15 @@ MQTTProtocolHandler::~MQTTProtocolHandler()
   release_will_properties();
 }
 
+size_t MQTTProtocolHandler::unread_buffered_bytes() const
+{
+  size_t ret = 0;
+  if (MQ_NOT_NULL(buffer_) && read_end_ >= read_begin_) {
+    ret = read_end_ - read_begin_;
+  }
+  return ret;
+}
+
 int MQTTProtocolHandler::init(MQTTSocket* socket, const std::string& client_ip, int client_port)
 {
   int ret = MQ_SUCCESS;

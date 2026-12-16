@@ -1,4 +1,5 @@
 #pragma once
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <cstddef>
 #include <cstdint>
@@ -11,7 +12,11 @@ class MQTTSocket
 {
  public:
   MQTTSocket(int fd = -1)
-      : fd_(fd), connected_(fd >= 0), graceful_close_pending_(false), peer_port_(0)
+      : fd_(fd),
+        connected_(fd >= 0),
+        graceful_close_pending_(false),
+        buffered_unread_(0),
+        peer_port_(0)
   {
   }
   // 析构必须释放 fd。优雅关闭若还没排空，这里清掉标志后按普通关闭处理，避免泄漏。
@@ -24,6 +29,12 @@ class MQTTSocket
   // Socket operations
   int listen(const char* ip, int port, bool reuse = true, int backlog = 128);
   int accept(MQTTSocket*& client);  // 返回具体错误码
+  // 只做 accept，不分配对象。EAGAIN 返回 MQ_ERR_SOCKET_ACCEPT_WOULDBLOCK。
+  int accept_raw(int& fd, struct sockaddr_in& addr, socklen_t& len);
+  // 在调用线程用 root 分配器构造客户端 socket，失败时关闭 fd。
+  // root 分配器是线程局部的，必须在最终处理该连接的线程上调用。
+  static int adopt_accepted(int fd, const struct sockaddr_in& addr, socklen_t len,
+                            MQTTSocket*& client);
   int connect(const char* ip, int port);
   // Fill peer_addr_/peer_port_ from an address already returned by accept().
   // getpeername() can fail after a RST even when accept() supplied the endpoint.
@@ -45,6 +56,8 @@ class MQTTSocket
   // 对端因此读不到刚写出的 DISCONNECT。connected_ 置 false，发送路径不再写。
   int shutdown_write();
   bool graceful_close_pending() const { return graceful_close_pending_; }
+  // 协议读缓冲里已经离开套接字、尚未解析的字节。排空时和之后才 recv 到的字节加在一起。
+  void account_buffered_unread(size_t bytes) { buffered_unread_ += bytes; }
   int drain_and_close(int max_wait_ms, size_t max_bytes);
 
   static const int kGracefulDrainMs;
@@ -72,6 +85,7 @@ class MQTTSocket
   bool connected_;
   // 仅属主线程访问。
   bool graceful_close_pending_;
+  size_t buffered_unread_;
   std::string peer_addr_;
   int peer_port_;
 
