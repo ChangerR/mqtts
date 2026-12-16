@@ -266,6 +266,9 @@ void SendWorkerPool::worker_main(size_t worker_id)
         worker->window_blocked.erase(client);
         --worker->pending_count;
       }
+      if (session_manager_) {
+        session_manager_->on_worker_capacity_freed();
+      }
 
       // 更新统计信息
       const int completed = result == MQ_ERR_PACKET_DROPPED ? MQ_SUCCESS : result;

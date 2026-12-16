@@ -28,6 +28,7 @@
 #include "pthread_rwlock_wrapper.h"
 #include "singleton.h"
 #include "mqtt_event_forwarding_service.h"
+#include "mqtt_event_notifier.h"
 #include "forwarding_connection_pool.h"
 #include "mqtt_forwarding_rpc_client.h"
 #include "mqtt_forwarding_service.h"
@@ -149,10 +150,27 @@ class ThreadLocalSessionManager
   // Emit leftover queue-full / dispatch / handler-not-found summaries after 1s of quiet.
   void flush_queue_full_reports();
 
-  // 跨线程会话接管。只入队，由本事件线程的事件循环回调执行。
+  // 跨线程会话接管。只入队，由本线程的分发协程执行。
   int enqueue_takeover(const std::string& client_id, MQTTProtocolHandler* newcomer,
                        const std::shared_ptr<SessionTakeoverGate>& gate);
   int process_control_messages();
+
+  bool dispatcher_running() const
+  {
+    return dispatcher_running_.load(std::memory_order_acquire);
+  }
+  // 任意线程。调用方先在 queue_mutex_ 内入队，解锁后再调用。不在这里取队列。
+  // 属主线程只 signal 条件变量，把分发协程挂上当前 active 列表，不写 eventfd。
+  // 其他线程写 eventfd，由桥接协程转成同线程 signal。
+  void wake_dispatcher();
+  // 仅属主线程。上一轮 worker 满、收件箱仍有消息时为 true。
+  bool dispatch_blocked() const { return dispatch_blocked_; }
+  // 仅事件循环回调。pfn 在 active 列表之后，写 eventfd 才能让下一次 epoll 返回。
+  // worker 满时不写，避免和桥接协程读空 armed_ 组成 0 ms 空转。
+  void wake_dispatcher_from_eventloop();
+  // 仅属主线程。worker 减少 pending_count 之后调用。
+  void on_worker_capacity_freed();
+  bool has_inbox_work() const { return inbox_count_.load(std::memory_order_acquire) != 0; }
 
   /**
    * @brief 等待新消息到达（协程友好的阻塞等待）
@@ -242,9 +260,34 @@ class ThreadLocalSessionManager
   std::unique_ptr<SendWorkerPool> worker_pool_;
   ProtocolCounters protocol_counters_;
 
+  // 分发协程只在属主线程等待。notify 可从任意线程调用。
+  runtime::EventNotifier dispatch_notifier_;
+  // 分发协程等在这上面，同线程 signal 会把它挂进 active 列表。eventfd 只给桥接协程。
+  runtime::CoroutineCondition dispatch_cond_;
+  runtime::TaskHandle dispatcher_task_;
+  runtime::TaskHandle dispatch_bridge_task_;
+  // 跨线程共享。start_dispatcher 以 release 置位，事件循环以 acquire 读取。
+  std::atomic<bool> dispatcher_running_;
+  // 跨线程共享。析构以 release 置位，分发协程以 acquire 读取。
+  std::atomic<bool> dispatcher_stop_;
+  // 跨线程共享。pending_messages_ 与 takeover_requests_ 的条数之和。
+  // 只在持有 queue_mutex_ 时以 release 增减，has_inbox_work 以 acquire 读取。
+  std::atomic<size_t> inbox_count_;
+  // 仅属主线程访问。上一轮 worker 满、没有进展，等容量释放，不自唤醒。
+  bool dispatch_blocked_;
+
   bool is_handler_valid(MQTTProtocolHandler* handler) const;
   int safe_remove_session(const std::string& client_id, SessionInfo* info);
   int internal_process_messages(int max_process_count);
+  static void* dispatcher_entry(void* arg);
+  static void* dispatch_bridge_entry(void* arg);
+  void dispatcher_main();
+  void dispatch_bridge_main();
+  void start_dispatcher();
+  void stop_dispatcher();
+  // 调用方持有 queue_mutex_。
+  void note_inbox_added(size_t count);
+  void note_inbox_removed(size_t count);
 };
 
 struct FanoutResult

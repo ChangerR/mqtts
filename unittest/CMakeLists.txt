@@ -307,5 +307,7 @@ add_test(NAME mqtt_durable_review_integration COMMAND ${Python3_EXECUTABLE} ${CM
 set_tests_properties(mqtt_durable_review_integration PROPERTIES TIMEOUT 90)
 add_test(NAME mqtt_retain_replay_lock COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/retain_replay_lock.py --broker $<TARGET_FILE:mqtts>)
 set_tests_properties(mqtt_retain_replay_lock PROPERTIES TIMEOUT 60)
+add_test(NAME mqtt_latency_floor_integration COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/latency_floor_integration.py --broker $<TARGET_FILE:mqtts>)
+set_tests_properties(mqtt_latency_floor_integration PROPERTIES TIMEOUT 120)
 
 set_property(TARGET test_send_publish PROPERTY CXX_STANDARD 17)

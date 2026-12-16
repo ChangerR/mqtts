@@ -207,18 +207,26 @@ bool persisted_target_contains(const std::vector<std::string>& persisted_targets
   return found;
 }
 
+const int kDispatcherIdleWaitMs = 100;
+const int kDispatchBatch = 1024;
+
 }  // namespace
 
 //==============================================================================
 // ThreadLocalSessionManager实现
 //==============================================================================
 
-ThreadLocalSessionManager::ThreadLocalSessionManager(std::thread::id thread_id, MQTTAllocator* allocator)
+ThreadLocalSessionManager::ThreadLocalSessionManager(std::thread::id thread_id,
+                                                     MQTTAllocator* allocator)
     : thread_id_(thread_id),
       allocator_(allocator),
       initialized_(false),
       session_removal_timeout_ms_(3000),
-      has_new_messages_(false)
+      has_new_messages_(false),
+      dispatcher_running_(false),
+      dispatcher_stop_(false),
+      inbox_count_(0),
+      dispatch_blocked_(false)
 {
   // 构造函数只做简单的成员变量初始化
   // 复杂的初始化逻辑移到init()方法中
@@ -226,41 +234,45 @@ ThreadLocalSessionManager::ThreadLocalSessionManager(std::thread::id thread_id, 
 
 int ThreadLocalSessionManager::init()
 {
+  int ret = MQ_SUCCESS;
   if (initialized_) {
-    return MQ_SUCCESS;  // 已经初始化过了
-  }
-
-  // Initialize allocator if not provided
-  if (!allocator_) {
+    ret = MQ_SUCCESS;
+  } else if (!allocator_) {
     std::string child_name = "session_manager_" + std::to_string(std::hash<std::thread::id>{}(thread_id_));
     allocator_ = MQTTMemoryManager::get_instance().get_root_allocator()->create_child(
         child_name, MQTTMemoryTag::MEM_TAG_SESSION_MANAGER, 0);
     if (!allocator_) {
       LOG_ERROR("Failed to create allocator for ThreadLocalSessionManager");
-      return MQ_ERR_SESSION_MANAGER_NOT_READY;
+      ret = MQ_ERR_SESSION_MANAGER_NOT_READY;
     }
   }
 
-  LOG_INFO("ThreadLocalSessionManager initialized for thread: {} with allocator: {}",
-           std::hash<std::thread::id>{}(thread_id_), allocator_->get_id());
+  if (MQ_SUCC(ret) && !initialized_) {
+    LOG_INFO("ThreadLocalSessionManager initialized for thread: {} with allocator: {}",
+             std::hash<std::thread::id>{}(thread_id_), allocator_->get_id());
 
-  // Initialize worker pool
-  try {
-    worker_pool_.reset(new SendWorkerPool(4, 1000));
-    worker_pool_->set_session_manager(this);
-    worker_pool_->start();
-    LOG_DEBUG("SendWorkerPool initialized for thread: {}", std::hash<std::thread::id>{}(thread_id_));
-  } catch (const std::exception& e) {
-    LOG_ERROR("Failed to initialize SendWorkerPool: {}", e.what());
-    return MQ_ERR_SESSION_MANAGER_NOT_READY;
+    try {
+      worker_pool_.reset(new SendWorkerPool(4, 1000));
+      worker_pool_->set_session_manager(this);
+      worker_pool_->start();
+      LOG_DEBUG("SendWorkerPool initialized for thread: {}",
+                std::hash<std::thread::id>{}(thread_id_));
+    } catch (const std::exception& e) {
+      LOG_ERROR("Failed to initialize SendWorkerPool: {}", e.what());
+      ret = MQ_ERR_SESSION_MANAGER_NOT_READY;
+    }
+    if (MQ_SUCC(ret)) {
+      start_dispatcher();
+      initialized_ = true;
+    }
   }
-
-  initialized_ = true;
-  return MQ_SUCCESS;
+  return ret;
 }
 
 ThreadLocalSessionManager::~ThreadLocalSessionManager()
 {
+  stop_dispatcher();
+
   // 首先停止Worker池
   if (worker_pool_) {
     worker_pool_->stop();
@@ -287,6 +299,7 @@ ThreadLocalSessionManager::~ThreadLocalSessionManager()
   // 清空待发送队列
   while (!pending_messages_.empty()) {
     pending_messages_.pop_front();
+    note_inbox_removed(1);
   }
 
   // 通知所有等待的协程退出
@@ -408,34 +421,29 @@ SafeHandlerRef ThreadLocalSessionManager::get_safe_handler(const MQTTString& cli
 
 int ThreadLocalSessionManager::enqueue_message(const PendingMessage& message)
 {
+  int ret = MQ_SUCCESS;
   if (!initialized_) {
     LOG_ERROR("ThreadLocalSessionManager not initialized");
-    return MQ_ERR_SESSION_MANAGER_NOT_READY;
-  }
-  
-  int ret = MQ_SUCCESS;
-
-  if (from_mqtt_string(message.get_target_client_id()).empty()) {
+    ret = MQ_ERR_SESSION_MANAGER_NOT_READY;
+  } else if (from_mqtt_string(message.get_target_client_id()).empty()) {
     LOG_ERROR("Target client ID cannot be empty");
     ret = MQ_ERR_PARAM_V2;
+  } else if (get_pending_message_count() >= 10000) {
+    log_queue_full("cannot enqueue more messages");
+    ret = MQ_ERR_QUEUE_FULL;
   } else {
-    // Pre-check queue capacity to avoid potential allocation failures
-    if (get_pending_message_count() >= 10000) {  // Reasonable queue limit
-      log_queue_full("cannot enqueue more messages");
-      ret = MQ_ERR_QUEUE_FULL;
-    } else {
-      {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        pending_messages_.push_back(message);
-        has_new_messages_.store(true);
-      }
-
-      // 通知等待的协程有新消息到达
-      new_message_cond_.signal();
-
-      LOG_DEBUG("Message enqueued for client: {} (queue size: {})",
-                from_mqtt_string(message.get_target_client_id()), get_pending_message_count());
+    {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      pending_messages_.push_back(message);
+      has_new_messages_.store(true);
+      note_inbox_added(1);
     }
+
+    new_message_cond_.signal();
+    wake_dispatcher();
+
+    LOG_DEBUG("Message enqueued for client: {} (queue size: {})",
+              from_mqtt_string(message.get_target_client_id()), get_pending_message_count());
   }
 
   return ret;
@@ -465,10 +473,11 @@ int ThreadLocalSessionManager::enqueue_shared_message(const SharedMessageContent
         std::lock_guard<std::mutex> lock(queue_mutex_);
         pending_messages_.push_back(message);
         has_new_messages_.store(true);
+        note_inbox_added(1);
       }
 
-      // 通知等待的协程有新消息到达
       new_message_cond_.signal();
+      wake_dispatcher();
 
       LOG_DEBUG("Shared message enqueued for client: {} (queue size: {})",
                 from_mqtt_string(target_client_id), get_pending_message_count());
@@ -498,6 +507,7 @@ int ThreadLocalSessionManager::enqueue_shared_messages(
     } else {
       {
         std::lock_guard<std::mutex> lock(queue_mutex_);
+        size_t added = 0;
 
         for (const MQTTString& client_id : target_client_ids) {
           if (from_mqtt_string(client_id).empty()) {
@@ -508,13 +518,15 @@ int ThreadLocalSessionManager::enqueue_shared_messages(
           PendingMessageInfo message_info(content, client_id);
           PendingMessage message(message_info);
           pending_messages_.push_back(message);
+          added++;
         }
 
         has_new_messages_.store(true);
+        note_inbox_added(added);
       }
 
-      // 通知等待的协程有新消息到达
       new_message_cond_.signal();
+      wake_dispatcher();
 
       LOG_DEBUG("Shared messages enqueued for {} clients (queue size: {})",
                 target_client_ids.size(), get_pending_message_count());
@@ -528,7 +540,7 @@ int ThreadLocalSessionManager::enqueue_takeover(const std::string& client_id,
                                                 MQTTProtocolHandler* newcomer,
                                                 const std::shared_ptr<SessionTakeoverGate>& gate)
 {
-  int ret = 0;
+  int ret = MQ_SUCCESS;
   if (!initialized_) {
     ret = MQ_ERR_SESSION_MANAGER_NOT_READY;
   } else if (!gate) {
@@ -541,7 +553,9 @@ int ThreadLocalSessionManager::enqueue_takeover(const std::string& client_id,
     {
       std::lock_guard<std::mutex> lock(queue_mutex_);
       takeover_requests_.push(std::move(request));
+      note_inbox_added(1);
     }
+    wake_dispatcher();
     ret = MQ_SUCCESS;
   }
   return ret;
@@ -563,6 +577,7 @@ int ThreadLocalSessionManager::process_control_messages()
         }
         request = std::move(takeover_requests_.front());
         takeover_requests_.pop();
+        note_inbox_removed(1);
       }
 
       if (!request.gate || !request.gate->arm()) {
@@ -612,6 +627,152 @@ void ThreadLocalSessionManager::flush_queue_full_reports()
   flush_handler_not_found_log();
 }
 
+void ThreadLocalSessionManager::note_inbox_added(size_t count)
+{
+  if (count != 0) {
+    inbox_count_.fetch_add(count, std::memory_order_release);
+  }
+}
+
+void ThreadLocalSessionManager::note_inbox_removed(size_t count)
+{
+  if (count != 0) {
+    inbox_count_.fetch_sub(count, std::memory_order_release);
+  }
+}
+
+void ThreadLocalSessionManager::wake_dispatcher()
+{
+  if (thread_id_ == std::this_thread::get_id()) {
+    dispatch_cond_.signal();
+  } else {
+    (void)dispatch_notifier_.notify();
+  }
+}
+
+void ThreadLocalSessionManager::wake_dispatcher_from_eventloop()
+{
+  if (!dispatch_blocked_) {
+    (void)dispatch_notifier_.notify();
+  }
+}
+
+void ThreadLocalSessionManager::on_worker_capacity_freed()
+{
+  if (dispatch_blocked_) {
+    dispatch_blocked_ = false;
+    wake_dispatcher();
+  }
+}
+
+void ThreadLocalSessionManager::start_dispatcher()
+{
+  int ret = dispatch_notifier_.init();
+  if (MQ_FAIL(ret)) {
+    LOG_ERROR("Failed to init dispatch notifier: {}", ret);
+  } else {
+    dispatcher_task_ = runtime::current_runtime().spawn(dispatcher_entry, this, 128 * 1024);
+    if (!dispatcher_task_.is_valid()) {
+      LOG_ERROR("Failed to spawn dispatch coroutine");
+      dispatch_notifier_.destroy();
+    } else {
+      dispatch_bridge_task_ =
+          runtime::current_runtime().spawn(dispatch_bridge_entry, this, 128 * 1024);
+      if (!dispatch_bridge_task_.is_valid()) {
+        LOG_ERROR("Failed to spawn dispatch bridge coroutine");
+        dispatcher_stop_.store(true, std::memory_order_release);
+        dispatch_cond_.signal();
+        if (dispatcher_task_.join(1000) != 0) {
+          LOG_WARN("Dispatch coroutine did not stop before timeout; detaching task");
+        }
+        dispatcher_task_.release();
+        dispatcher_stop_.store(false, std::memory_order_release);
+        dispatch_notifier_.destroy();
+      } else {
+        dispatcher_running_.store(true, std::memory_order_release);
+      }
+    }
+  }
+}
+
+void ThreadLocalSessionManager::stop_dispatcher()
+{
+  dispatcher_stop_.store(true, std::memory_order_release);
+  dispatch_cond_.signal();
+  (void)dispatch_notifier_.notify();
+  const bool on_owner_thread = (thread_id_ == std::this_thread::get_id());
+  if (!on_owner_thread) {
+    dispatcher_task_.release();
+    dispatch_bridge_task_.release();
+    LOG_WARN("Dispatch coroutine stopped from a foreign thread; task was detached");
+  } else {
+    if (dispatcher_task_.is_valid() && dispatcher_task_.join(1000) != 0) {
+      LOG_WARN("Dispatch coroutine did not stop before timeout; detaching task");
+    }
+    dispatcher_task_.release();
+    if (dispatch_bridge_task_.is_valid() && dispatch_bridge_task_.join(1000) != 0) {
+      LOG_WARN("Dispatch bridge coroutine did not stop before timeout; detaching task");
+    }
+    dispatch_bridge_task_.release();
+  }
+  dispatch_notifier_.destroy();
+}
+
+void* ThreadLocalSessionManager::dispatcher_entry(void* arg)
+{
+  ThreadLocalSessionManager* self = static_cast<ThreadLocalSessionManager*>(arg);
+  if (self != NULL) {
+    self->dispatcher_main();
+  }
+  return NULL;
+}
+
+void* ThreadLocalSessionManager::dispatch_bridge_entry(void* arg)
+{
+  ThreadLocalSessionManager* self = static_cast<ThreadLocalSessionManager*>(arg);
+  if (self != NULL) {
+    self->dispatch_bridge_main();
+  }
+  return NULL;
+}
+
+void ThreadLocalSessionManager::dispatch_bridge_main()
+{
+  // eventfd 只能有一个等待者。桥接协程把它转成同线程条件变量信号。
+  while (!dispatcher_stop_.load(std::memory_order_acquire)) {
+    (void)dispatch_notifier_.wait(-1);
+    if (dispatcher_stop_.load(std::memory_order_acquire)) {
+      break;
+    }
+    dispatch_cond_.signal();
+  }
+}
+
+void ThreadLocalSessionManager::dispatcher_main()
+{
+  while (!dispatcher_stop_.load(std::memory_order_acquire)) {
+    if (!has_inbox_work()) {
+      (void)dispatch_cond_.wait(kDispatcherIdleWaitMs);
+    }
+    if (dispatcher_stop_.load(std::memory_order_acquire)) {
+      break;
+    }
+    (void)process_control_messages();
+    const int dispatched = process_pending_messages_nowait(kDispatchBatch);
+    const bool inbox_left = has_inbox_work();
+    if (!inbox_left) {
+      dispatch_blocked_ = false;
+    } else if (dispatched > 0) {
+      dispatch_blocked_ = false;
+      // 积压时让出一次，worker 先于下一次 epoll 运行。空等 1ms 只出现在队列超过一批时。
+      (void)runtime::current_runtime().wait(-1, 0, 1);
+    } else {
+      dispatch_blocked_ = true;
+      (void)dispatch_cond_.wait(kDispatcherIdleWaitMs);
+    }
+  }
+}
+
 int ThreadLocalSessionManager::process_pending_messages_nowait(int max_process_count)
 {
   int ret = 0;
@@ -640,6 +801,7 @@ int ThreadLocalSessionManager::process_pending_messages_nowait(int max_process_c
           } else {
             message = std::move(pending_messages_.front());
             pending_messages_.pop_front();
+            note_inbox_removed(1);
             has_message = true;
             if (pending_messages_.empty()) {
               has_new_messages_.store(false);
@@ -669,6 +831,7 @@ int ThreadLocalSessionManager::process_pending_messages_nowait(int max_process_c
           std::lock_guard<std::mutex> lock(queue_mutex_);
           pending_messages_.push_front(std::move(message));
           has_new_messages_.store(true);
+          note_inbox_added(1);
         }
         break;
       }
@@ -722,6 +885,7 @@ int ThreadLocalSessionManager::internal_process_messages(int max_process_count)
       if (!pending_messages_.empty()) {
         message = std::move(pending_messages_.front());
         pending_messages_.pop_front();
+        note_inbox_removed(1);
         has_message = true;
 
         // 如果队列空了，重置新消息标志
