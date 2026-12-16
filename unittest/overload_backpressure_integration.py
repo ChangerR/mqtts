@@ -273,17 +273,20 @@ def no_hol_across_clients(binary, flood):
         ready = reader.stdout.readline()
         if not ready.startswith('recv ready'):
             raise AssertionError('fast receiver did not subscribe: %r\n%s' % (ready, broker.tail()))
-        publisher = Client(broker.port)
-        connect(publisher, 'pr10-hol-pub', 5, 60)
-        publisher.sock.settimeout(30)
+        slow_publisher = Client(broker.port)
+        connect(slow_publisher, 'pr10-hol-slow-pub', 5, 60)
+        fast_publisher = Client(broker.port)
+        connect(fast_publisher, 'pr10-hol-pub', 5, 60)
+        slow_publisher.sock.settimeout(30)
+        fast_publisher.sock.settimeout(30)
         slow_packet = qos0_packet('pr10/slow', b's', 5)
-        # 先把慢订阅者写满，让它被记成写阻塞。之后的计时不再包含这段发现时间。
-        publisher.sock.sendall(slow_packet * 2000)
+        # 慢订阅者单独一条连接。它的等待发生在自己的读协程里，不能算进 C2 的延迟。
+        slow_publisher.sock.sendall(slow_packet * 2000)
         time.sleep(0.2)
         for seq in range(count):
-            publisher.sock.sendall(slow_packet)
+            slow_publisher.sock.sendall(slow_packet)
             stamp = time.monotonic_ns()
-            publisher.sock.sendall(qos0_packet(
+            fast_publisher.sock.sendall(qos0_packet(
                 'pr10/fast', stamp.to_bytes(8, 'big') + struct.pack('!I', seq), 5))
         try:
             out, err = reader.communicate(timeout=30)
