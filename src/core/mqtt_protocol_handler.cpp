@@ -2037,22 +2037,21 @@ int MQTTProtocolHandler::send_parts_with_lock(const uint8_t* head, size_t head_s
                                               const uint8_t* body, size_t body_size,
                                               int timeout_ms)
 {
+  int ret = MQ_SUCCESS;
+  bool finished = false;
   if (!socket_ || !head || head_size == 0 || (body_size > 0 && !body) ||
       head_size + body_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
     LOG_ERROR("Invalid parameters for send_parts_with_lock: socket={}, head={}, size={}+{}",
               socket_ ? "valid" : "null", head ? "valid" : "null", head_size, body_size);
-    return MQ_ERR_INVALID_ARGS;
+    ret = MQ_ERR_INVALID_ARGS;
+    finished = true;
   }
+
   const size_t size = head_size + body_size;
-
-  // 尝试在超时时间内获取写入锁
-  auto start_time = std::chrono::steady_clock::now();
-
-  while (true) {
-    // 尝试获取锁
+  const auto start_time = std::chrono::steady_clock::now();
+  while (!finished) {
     bool expected = false;
     if (write_lock_acquired_.compare_exchange_weak(expected, true)) {
-      // 成功获取锁，执行发送操作
       const int result = socket_->send_parts(head, static_cast<int>(head_size), body,
                                              static_cast<int>(body_size));
       const bool blocked = socket_->take_send_blocked();
@@ -2063,9 +2062,9 @@ int MQTTProtocolHandler::send_parts_with_lock(const uint8_t* head, size_t head_s
           // 字节已经进内核缓冲。等待过程中打上的 stall 到此为止，健康订阅者恢复背压。
           int64_t last = queue_budget_->last_stall_ms.load(std::memory_order_acquire);
           if (last != 0) {
-            queue_budget_->last_stall_ms.compare_exchange_strong(
-                last, static_cast<int64_t>(0), std::memory_order_release,
-                std::memory_order_relaxed);
+            queue_budget_->last_stall_ms.compare_exchange_strong(last, static_cast<int64_t>(0),
+                                                                 std::memory_order_release,
+                                                                 std::memory_order_relaxed);
           }
         } else if (blocked) {
           const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2075,7 +2074,6 @@ int MQTTProtocolHandler::send_parts_with_lock(const uint8_t* head, size_t head_s
         }
       }
 
-      // 释放锁并通知等待的协程
       write_lock_acquired_.store(false);
       write_lock_condition_.broadcast();
 
@@ -2092,32 +2090,28 @@ int MQTTProtocolHandler::send_parts_with_lock(const uint8_t* head, size_t head_s
         LOG_DEBUG("Successfully sent {} bytes to client {}:{}", size, client_ip_.c_str(),
                   client_port_);
       }
-
-      return result;
-    }
-
-    // 锁被占用，检查是否超时
-    if (timeout_ms > 0) {
-      std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-      int64_t elapsed =
+      ret = result;
+      finished = true;
+    } else if (timeout_ms > 0) {
+      const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+      const int64_t elapsed =
           std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count();
-
       if (elapsed >= timeout_ms) {
         LOG_WARN("Failed to acquire write lock within {}ms for client {}:{}", timeout_ms,
                  client_ip_.c_str(), client_port_);
-        return MQ_ERR_TIMEOUT;
-      }
-
-      // 等待锁释放信号，剩余时间
-      int remaining_time = timeout_ms - static_cast<int>(elapsed);
-      if (remaining_time > 0) {
-        write_lock_condition_.wait(std::min(remaining_time, 100));  // 最多等待100ms
+        ret = MQ_ERR_TIMEOUT;
+        finished = true;
+      } else {
+        const int remaining_time = timeout_ms - static_cast<int>(elapsed);
+        if (remaining_time > 0) {
+          write_lock_condition_.wait(std::min(remaining_time, 100));
+        }
       }
     } else {
-      // 无超时限制，等待锁释放信号
-      write_lock_condition_.wait(100);  // 每100ms检查一次
+      write_lock_condition_.wait(100);
     }
   }
+  return ret;
 }
 
 int MQTTProtocolHandler::send_connack(ReasonCode reason_code, bool session_present)

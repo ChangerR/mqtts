@@ -1,13 +1,16 @@
 #include "mqtt_session_manager_v2.h"
-#include "mqtt_retain_store.h"
+#include <sys/eventfd.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <algorithm>
 #include <chrono>
 #include <sstream>
-#include <utility>
 #include <unordered_map>
+#include <utility>
 #include "logger.h"
 #include "mqtt_define.h"
 #include "mqtt_protocol_handler.h"
+#include "mqtt_retain_store.h"
 #include "mqtt_runtime.h"
 
 // 错误代码已在mqtt_define.h中统一定义
@@ -19,6 +22,23 @@ thread_local uint64_t queue_full_dropped = 0;
 thread_local const char* queue_full_detail = "";
 thread_local std::chrono::steady_clock::time_point queue_full_last_report{};
 thread_local std::chrono::steady_clock::time_point queue_full_last_drop{};
+
+// 连续派发时让出一次。用本线程自己的 eventfd，不占用跨线程唤醒那只 armed_ 计数，
+// 写完再等，下一轮 epoll 马上返回，不是 1ms 硬睡。
+void yield_to_event_loop(int timeout_ms)
+{
+  static thread_local int fd = -1;
+  if (fd < 0) {
+    fd = static_cast<int>(::syscall(SYS_eventfd2, 0, EFD_NONBLOCK | EFD_CLOEXEC));
+  }
+  if (fd >= 0) {
+    const uint64_t one = 1;
+    (void)::syscall(SYS_write, fd, &one, sizeof(one));
+    (void)runtime::current_runtime().wait_readable(fd, timeout_ms);
+    uint64_t value = 0;
+    (void)::syscall(SYS_read, fd, &value, sizeof(value));
+  }
+}
 
 void emit_queue_full_log()
 {
@@ -229,7 +249,8 @@ int64_t steady_ms_at(std::chrono::steady_clock::time_point when)
 bool budget_is_stalled(const SessionQueueBudget& budget, int64_t now_ms, uint32_t)
 {
   // 规划 14.4：慢消费者只看最近 100ms 内的写阻塞，外加这次 send 还没返回的等待。
-  // 不能把「积压仍高于低水位」算进去。那样发布端不再等，队列降不到低水位，一次 EAGAIN 就会把背压关掉。
+  // 不能把「积压仍高于低水位」算进去。那样发布端不再等，队列降不到低水位，一次 EAGAIN
+  // 就会把背压关掉。
   bool stalled = budget.send_blocked.load(std::memory_order_acquire) != 0;
   if (!stalled) {
     const int64_t last = budget.last_stall_ms.load(std::memory_order_acquire);
@@ -925,14 +946,19 @@ void ThreadLocalSessionManager::dispatcher_main()
     }
     (void)process_control_messages();
     (void)process_pending_messages_nowait(kDispatchBatch);
-    const bool more = has_inbox_work() || backlog_messages_ != 0;
-    if (!more || !ready_clients_.empty()) {
-      // 还有可派发的客户端就马上继续，不再空等 1ms。
+    const bool inbox = has_inbox_work();
+    const bool ready = !ready_clients_.empty();
+    if (inbox || ready) {
+      // 还有跨线程新消息，或还能继续派。让出一次给同线程读协程，不要 1ms 硬睡。
+      // 不置 dispatch_blocked_，worker 不会把分发器加回当前 active 列表。
       dispatch_blocked_ = false;
-    } else {
-      // 在途已到每个客户端的上限，等 worker 完成后再派。信号在 wait 入队之后才会到。
+      yield_to_event_loop(kDispatcherIdleWaitMs);
+    } else if (backlog_messages_ != 0) {
+      // 在途已到每个客户端的上限，且没有新的入站。等 worker 完成后再派。
       dispatch_blocked_ = true;
       (void)dispatch_cond_.wait(kDispatcherIdleWaitMs);
+      dispatch_blocked_ = false;
+    } else {
       dispatch_blocked_ = false;
     }
   }
