@@ -1,21 +1,22 @@
 #include "mqtt_protocol_handler.h"
 #include <arpa/inet.h>
+#include <sys/socket.h>
 #include <unistd.h>
+#include <chrono>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include "logger.h"
 #include "mqtt_allocator.h"
+#include "mqtt_connack_limits.h"
+#include "mqtt_connection_watch.h"
 #include "mqtt_coroutine_utils.h"
 #include "mqtt_memory_tags.h"
 #include "mqtt_parser.h"
 #include "mqtt_runtime.h"
-#include "mqtt_connack_limits.h"
-#include "mqtt_connection_watch.h"
 #include "mqtt_session_manager_v2.h"
 #include "mqtt_socket.h"
-#include <mutex>
-#include <sys/socket.h>
 namespace mqtt {
 
 static const size_t kInitialReadBufferSize = 4096;
@@ -118,9 +119,11 @@ MQTTProtocolHandler::MQTTProtocolHandler(MQTTAllocator* allocator)
       version_negotiated_(false),
       allow_mqtt3x_(true),
       serialize_buffer_(nullptr),
+      qos0_header_(nullptr),
       write_lock_acquired_(false),
       write_lock_condition_(),
       session_manager_(nullptr),
+      queue_budget_(),
       auth_manager_(nullptr),
       current_user_info_(nullptr),
       current_auth_context_(nullptr),
@@ -140,11 +143,67 @@ MQTTProtocolHandler::MQTTProtocolHandler(MQTTAllocator* allocator)
     }
 
     serialize_buffer_ = new (allocator_->allocate(sizeof(MQTTBuffer))) MQTTBuffer(allocator_);
+    qos0_header_ = new (allocator_->allocate(sizeof(MQTTBuffer))) MQTTBuffer(allocator_);
+  }
+}
+
+void MQTTProtocolHandler::note_queue_stall(void* arg)
+{
+  SessionQueueBudget* budget = static_cast<SessionQueueBudget*>(arg);
+  if (budget != NULL) {
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    int64_t started = budget->stall_started_ms.load(std::memory_order_acquire);
+    if (started == 0) {
+      budget->stall_started_ms.compare_exchange_strong(started, now_ms, std::memory_order_release,
+                                                       std::memory_order_relaxed);
+    }
+    budget->send_blocked.store(1, std::memory_order_release);
+    budget->last_stall_ms.store(now_ms, std::memory_order_release);
+  }
+}
+
+void MQTTProtocolHandler::finish_queue_send(int result, bool blocked)
+{
+  if (!queue_budget_) {
+    return;
+  }
+  queue_budget_->send_blocked.store(0, std::memory_order_release);
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+  const int64_t started = queue_budget_->stall_started_ms.load(std::memory_order_acquire);
+  const bool sustained = started != 0 && (now_ms - started) >= kTransientStallGraceMs;
+  queue_budget_->stall_started_ms.store(0, std::memory_order_release);
+  if (result == 0) {
+    // 字节已经进内核缓冲。等待过程中打上的 stall 到此为止，健康订阅者恢复背压。
+    int64_t last = queue_budget_->last_stall_ms.load(std::memory_order_acquire);
+    if (last != 0) {
+      queue_budget_->last_stall_ms.compare_exchange_strong(
+          last, static_cast<int64_t>(0), std::memory_order_release, std::memory_order_relaxed);
+    }
+  } else if (blocked && sustained) {
+    queue_budget_->last_stall_ms.store(now_ms, std::memory_order_release);
+  } else if (blocked) {
+    // 瞬时 EAGAIN 已经返回。不要留下 100ms 窗口，否则快订阅者会被当成慢消费者。
+    int64_t last = queue_budget_->last_stall_ms.load(std::memory_order_acquire);
+    if (last != 0) {
+      queue_budget_->last_stall_ms.compare_exchange_strong(
+          last, static_cast<int64_t>(0), std::memory_order_release, std::memory_order_relaxed);
+    }
   }
 }
 
 MQTTProtocolHandler::~MQTTProtocolHandler()
 {
+  if (queue_budget_) {
+    queue_budget_->send_blocked.store(0, std::memory_order_release);
+    queue_budget_->stall_started_ms.store(0, std::memory_order_release);
+  }
+  if (socket_) {
+    socket_->set_send_block_hook(NULL, NULL);
+  }
   // Final cleanup - unregister from session manager if still connected (failsafe)
   cleanup_session_registration("in destructor");
 
@@ -158,6 +217,10 @@ MQTTProtocolHandler::~MQTTProtocolHandler()
   if (serialize_buffer_) {
     serialize_buffer_->~MQTTBuffer();
     allocator_->deallocate(serialize_buffer_, sizeof(MQTTBuffer));
+  }
+  if (qos0_header_) {
+    qos0_header_->~MQTTBuffer();
+    allocator_->deallocate(qos0_header_, sizeof(MQTTBuffer));
   }
   if (current_user_info_) {
     current_user_info_->~UserInfo();
@@ -244,7 +307,8 @@ void MQTTProtocolHandler::request_session_takeover(const std::shared_ptr<Session
 int MQTTProtocolHandler::fail_protocol(ReasonCode reason, int err)
 {
   int ret = MQ_SUCCESS;
-  // MQTT-3.14.0-1: no DISCONNECT before a successful CONNACK, so a fault during CONNECT just closes.
+  // MQTT-3.14.0-1: no DISCONNECT before a successful CONNACK, so a fault during CONNECT just
+  // closes.
   if (connected_ && version_negotiated_ && negotiated_protocol_version_ >= 5 && socket_ &&
       socket_->is_connected()) {
     if (MQ_SUCC(send_disconnect(reason))) {
@@ -666,8 +730,8 @@ int MQTTProtocolHandler::transmit_serialized(const uint8_t* data, size_t size)
   return send_data_with_lock(reinterpret_cast<const char*>(data), size);
 }
 
-int MQTTProtocolHandler::transmit_parts(const uint8_t* head, size_t head_size,
-                                        const uint8_t* body, size_t body_size)
+int MQTTProtocolHandler::transmit_parts(const uint8_t* head, size_t head_size, const uint8_t* body,
+                                        size_t body_size)
 {
   return send_parts_with_lock(head, head_size, body, body_size);
 }
@@ -717,29 +781,45 @@ int MQTTProtocolHandler::send_within_client_limit(Packet* packet, Serialize seri
     }
   }
   return send_data_with_lock(reinterpret_cast<const char*>(serialize_buffer_->data()),
-                            serialize_buffer_->size());
+                             serialize_buffer_->size());
 }
 
 namespace {
 size_t parsed_packet_size(PacketType type)
 {
   switch (type) {
-    case PacketType::CONNECT: return sizeof(ConnectPacket);
-    case PacketType::CONNACK: return sizeof(ConnAckPacket);
-    case PacketType::PUBLISH: return sizeof(PublishPacket);
-    case PacketType::PUBACK: return sizeof(PubAckPacket);
-    case PacketType::PUBREC: return sizeof(PubRecPacket);
-    case PacketType::PUBREL: return sizeof(PubRelPacket);
-    case PacketType::PUBCOMP: return sizeof(PubCompPacket);
-    case PacketType::SUBSCRIBE: return sizeof(SubscribePacket);
-    case PacketType::SUBACK: return sizeof(SubAckPacket);
-    case PacketType::UNSUBSCRIBE: return sizeof(UnsubscribePacket);
-    case PacketType::UNSUBACK: return sizeof(UnsubAckPacket);
-    case PacketType::PINGREQ: return sizeof(PingReqPacket);
-    case PacketType::PINGRESP: return sizeof(PingRespPacket);
-    case PacketType::DISCONNECT: return sizeof(DisconnectPacket);
-    case PacketType::AUTH: return sizeof(AuthPacket);
-    default: return sizeof(Packet);
+    case PacketType::CONNECT:
+      return sizeof(ConnectPacket);
+    case PacketType::CONNACK:
+      return sizeof(ConnAckPacket);
+    case PacketType::PUBLISH:
+      return sizeof(PublishPacket);
+    case PacketType::PUBACK:
+      return sizeof(PubAckPacket);
+    case PacketType::PUBREC:
+      return sizeof(PubRecPacket);
+    case PacketType::PUBREL:
+      return sizeof(PubRelPacket);
+    case PacketType::PUBCOMP:
+      return sizeof(PubCompPacket);
+    case PacketType::SUBSCRIBE:
+      return sizeof(SubscribePacket);
+    case PacketType::SUBACK:
+      return sizeof(SubAckPacket);
+    case PacketType::UNSUBSCRIBE:
+      return sizeof(UnsubscribePacket);
+    case PacketType::UNSUBACK:
+      return sizeof(UnsubAckPacket);
+    case PacketType::PINGREQ:
+      return sizeof(PingReqPacket);
+    case PacketType::PINGRESP:
+      return sizeof(PingRespPacket);
+    case PacketType::DISCONNECT:
+      return sizeof(DisconnectPacket);
+    case PacketType::AUTH:
+      return sizeof(AuthPacket);
+    default:
+      return sizeof(Packet);
   }
 }
 
@@ -931,8 +1011,8 @@ int MQTTProtocolHandler::ensure_auth_state()
   }
 
   if (MQ_SUCC(ret) && nullptr == current_auth_context_) {
-    current_auth_context_ =
-        static_cast<auth::ClientAuthContext*>(allocator_->allocate(sizeof(auth::ClientAuthContext)));
+    current_auth_context_ = static_cast<auth::ClientAuthContext*>(
+        allocator_->allocate(sizeof(auth::ClientAuthContext)));
     if (nullptr == current_auth_context_) {
       LOG_ERROR("Failed to allocate memory for auth context");
       ret = MQ_ERR_MEMORY_ALLOC;
@@ -1020,7 +1100,8 @@ int MQTTProtocolHandler::handle_connect(const ConnectPacket* packet)
 
   if (MQ_SUCC(ret) && packet->protocol_version >= 5 &&
       ((packet->properties.has_receive_maximum && packet->properties.receive_maximum == 0) ||
-       (packet->properties.has_maximum_packet_size && packet->properties.maximum_packet_size == 0))) {
+       (packet->properties.has_maximum_packet_size &&
+        packet->properties.maximum_packet_size == 0))) {
     LOG_ERROR("CONNECT from client {}:{} uses Receive Maximum or Maximum Packet Size 0",
               client_ip_.c_str(), client_port_);
     reject_reason = ReasonCode::ProtocolError;
@@ -1049,9 +1130,10 @@ int MQTTProtocolHandler::handle_connect(const ConnectPacket* packet)
   }
 
   if (MQ_SUCC(ret) && packet->flags.will_flag) {
-    const WillConnectDecision will_decision = validate_will_connect(
-        packet->flags.will_qos, packet->flags.will_retain != 0, from_mqtt_string(packet->will_topic),
-        granted_qos_limit(), effective_limits().retain_available);
+    const WillConnectDecision will_decision =
+        validate_will_connect(packet->flags.will_qos, packet->flags.will_retain != 0,
+                              from_mqtt_string(packet->will_topic), granted_qos_limit(),
+                              effective_limits().retain_available);
     if (!will_decision.accept) {
       LOG_WARN("CONNECT will rejected for client {}:{} reason 0x{:02x}", client_ip_.c_str(),
                client_port_, static_cast<uint8_t>(will_decision.reason));
@@ -1129,18 +1211,20 @@ int MQTTProtocolHandler::handle_connect(const ConnectPacket* packet)
     uint32_t expiry = packet->protocol_version < 5
                           ? (packet->flags.clean_start ? 0 : store->max_session_expiry())
                           : packet->properties.session_expiry_interval;
-    const auto& principal = current_auth_context_ ? current_auth_context_->user_info.username
-                                                  : packet->username;
+    const auto& principal =
+        current_auth_context_ ? current_auth_context_->user_info.username : packet->username;
     auto opened = store->connect(from_mqtt_string(packet->client_id), from_mqtt_string(principal),
-                                  packet->flags.clean_start, expiry);
+                                 packet->flags.clean_start, expiry);
     if (opened.ok && opened.overflow_sequence && negotiated_protocol_version_ < 5) {
       store->disconnect(from_mqtt_string(packet->client_id), opened.epoch);
       ret = MQ_ERR_CONNECT_SERVER_UNAVAILABLE;
       reject_reason = ReasonCode::ServerUnavailable;
       need_reject = true;
     } else if (!opened.ok) {
-      ret = opened.not_authorized ? MQ_ERR_CONNECT_NOT_AUTHORIZED : MQ_ERR_CONNECT_SERVER_UNAVAILABLE;
-      reject_reason = opened.not_authorized ? ReasonCode::NotAuthorized : ReasonCode::ServerUnavailable;
+      ret =
+          opened.not_authorized ? MQ_ERR_CONNECT_NOT_AUTHORIZED : MQ_ERR_CONNECT_SERVER_UNAVAILABLE;
+      reject_reason =
+          opened.not_authorized ? ReasonCode::NotAuthorized : ReasonCode::ServerUnavailable;
       need_reject = true;
     } else {
       durable_epoch_ = opened.epoch;
@@ -1153,8 +1237,8 @@ int MQTTProtocolHandler::handle_connect(const ConnectPacket* packet)
   }
 
   if (MQ_SUCC(ret)) {
-    client_id_ =
-        MQTTString(packet->client_id.begin(), packet->client_id.end(), MQTTStrAllocator(allocator_));
+    client_id_ = MQTTString(packet->client_id.begin(), packet->client_id.end(),
+                            MQTTStrAllocator(allocator_));
     connected_ = true;
 
     LOG_DEBUG("Client {}:{} connected successfully with client_id: {}", client_ip_.c_str(),
@@ -1173,9 +1257,8 @@ int MQTTProtocolHandler::handle_connect(const ConnectPacket* packet)
       }
     } else if (session_manager_) {
       // 旧连接的清理已经结束。在下一次让出之前取消或立刻到期它的延迟遗嘱。
-      session_manager_->will_scheduler().observe_connect(from_mqtt_string(client_id_),
-                                                        packet->flags.clean_start != 0,
-                                                        session_present);
+      session_manager_->will_scheduler().observe_connect(
+          from_mqtt_string(client_id_), packet->flags.clean_start != 0, session_present);
     }
   }
 
@@ -1218,10 +1301,9 @@ int MQTTProtocolHandler::handle_connect(const ConnectPacket* packet)
       router_username = packet->username;
     }
 
-    int router_ret =
-        session_manager_->notify_router_client_connect(client_id_, router_username,
-                                                       packet->protocol_version, packet->keep_alive,
-                                                       packet->flags.clean_start);
+    int router_ret = session_manager_->notify_router_client_connect(
+        client_id_, router_username, packet->protocol_version, packet->keep_alive,
+        packet->flags.clean_start);
     if (MQ_SUCC(router_ret)) {
       LOG_DEBUG("Successfully notified router about client connect: {}",
                 from_mqtt_string(client_id_));
@@ -1413,8 +1495,8 @@ int MQTTProtocolHandler::handle_publish(PublishPacket* packet)
   }
 
   if (!finished && MQ_SUCC(ret) && packet->qos > granted_qos_limit()) {
-    LOG_WARN("PUBLISH QoS {} exceeds maximum {} from client {}:{}", packet->qos, granted_qos_limit(),
-             client_ip_.c_str(), client_port_);
+    LOG_WARN("PUBLISH QoS {} exceeds maximum {} from client {}:{}", packet->qos,
+             granted_qos_limit(), client_ip_.c_str(), client_port_);
     ret = close_for_flow(ReasonCode::QoSNotSupported, MQ_ERR_FLOW_CLOSED);
     finished = true;
   }
@@ -1429,8 +1511,8 @@ int MQTTProtocolHandler::handle_publish(PublishPacket* packet)
         finished = true;
         break;
       case ConnectionFlow::Qos2Admit::Exceeded:
-        LOG_WARN("Inbound receive maximum {} exceeded by client {}:{}", flow_.server_receive_maximum(),
-                 client_ip_.c_str(), client_port_);
+        LOG_WARN("Inbound receive maximum {} exceeded by client {}:{}",
+                 flow_.server_receive_maximum(), client_ip_.c_str(), client_port_);
         ret = close_for_flow(ReasonCode::ReceiveMaximumExceeded, MQ_ERR_FLOW_CLOSED);
         finished = true;
         break;
@@ -1441,11 +1523,12 @@ int MQTTProtocolHandler::handle_publish(PublishPacket* packet)
   }
 
   if (!finished && MQ_SUCC(ret) && auth_manager_ && current_auth_context_) {
-    (void)auth_manager_->check_publish(*current_auth_context_, packet->topic_name, packet->payload, auth_result);
+    (void)auth_manager_->check_publish(*current_auth_context_, packet->topic_name, packet->payload,
+                                       auth_result);
 
     if (auth::AuthResult::SUCCESS != auth_result) {
-      LOG_WARN("Client {}:{} publish authorization failed for topic '{}'",
-               client_ip_.c_str(), client_port_, from_mqtt_string(packet->topic_name));
+      LOG_WARN("Client {}:{} publish authorization failed for topic '{}'", client_ip_.c_str(),
+               client_port_, from_mqtt_string(packet->topic_name));
       auth_denied = true;
       const bool denied = auth_result == auth::AuthResult::ACCESS_DENIED ||
                           auth_result == auth::AuthResult::INVALID_CREDENTIALS ||
@@ -1465,8 +1548,8 @@ int MQTTProtocolHandler::handle_publish(PublishPacket* packet)
         ret = MQ_SUCCESS;
       }
     } else {
-      LOG_DEBUG("Client {}:{} authorized to publish to topic: {}", client_ip_.c_str(),
-                client_port_, from_mqtt_string(packet->topic_name));
+      LOG_DEBUG("Client {}:{} authorized to publish to topic: {}", client_ip_.c_str(), client_port_,
+                from_mqtt_string(packet->topic_name));
     }
   }
 
@@ -1477,8 +1560,9 @@ int MQTTProtocolHandler::handle_publish(PublishPacket* packet)
     ReasonCode ack_reason = ReasonCode::Success;
     if (session_manager_) {
       FanoutResult fanout;
-      int forward_ret = session_manager_->forward_publish_via_router(packet->topic_name, *packet,
-                                                                     client_id_, fanout);
+      int forward_ret = session_manager_->forward_publish_via_router(
+          packet->topic_name, *packet, client_id_, fanout,
+          effective_limits().publish_backpressure_max_wait_ms);
       if (forward_ret >= 0) {
         LOG_DEBUG("Successfully forwarded PUBLISH message to {} subscribers for topic: {}",
                   forward_ret, from_mqtt_string(packet->topic_name));
@@ -1637,19 +1721,23 @@ int MQTTProtocolHandler::handle_unsubscribe(const UnsubscribePacket* packet)
     }
     // 从本地存储中移除订阅
     remove_subscription(topic);
-    
+
     // 从全局session manager的topic tree中移除订阅（包括路由器）
     if (session_manager_) {
       int ret = session_manager_->unsubscribe_topic_with_router(topic, client_id_);
       if (MQ_FAIL(ret)) {
-        LOG_WARN("Failed to unregister subscription with session manager for client {}:{}, topic: {}, error: {}", 
-                 client_ip_.c_str(), client_port_, from_mqtt_string(topic), ret);
+        LOG_WARN(
+            "Failed to unregister subscription with session manager for client {}:{}, topic: {}, "
+            "error: {}",
+            client_ip_.c_str(), client_port_, from_mqtt_string(topic), ret);
       } else {
-        LOG_DEBUG("Successfully unregistered subscription with session manager for client {}:{}, topic: {}", 
-                  client_ip_.c_str(), client_port_, from_mqtt_string(topic));
+        LOG_DEBUG(
+            "Successfully unregistered subscription with session manager for client {}:{}, topic: "
+            "{}",
+            client_ip_.c_str(), client_port_, from_mqtt_string(topic));
       }
     }
-    
+
     reason_codes.push_back(ReasonCode::Success);
     LOG_DEBUG("Successfully unsubscribed client {}:{} from topic: {}", client_ip_.c_str(),
               client_port_, from_mqtt_string(topic));
@@ -1897,7 +1985,8 @@ int MQTTProtocolHandler::handle_subscribe(const SubscribePacket* packet)
 
       if (local_added && session_manager_) {
         // 路由 RPC 在保留锁外。失败时本地订阅还没进主题树。
-        subscribe_ret = session_manager_->announce_subscription_to_router(topic, client_id_, granted);
+        subscribe_ret =
+            session_manager_->announce_subscription_to_router(topic, client_id_, granted);
         if (MQ_FAIL(subscribe_ret)) {
           LOG_WARN(
               "Failed to register subscription with router for client {}:{}, topic: {}, error: {}",
@@ -1937,17 +2026,18 @@ int MQTTProtocolHandler::handle_subscribe(const SubscribePacket* packet)
           if (MQ_FAIL(subscribe_ret)) {
             guard.unlock();
             LOG_WARN(
-                "Failed to register subscription with session manager for client {}:{}, topic: {}, error: {}",
+                "Failed to register subscription with session manager for client {}:{}, topic: {}, "
+                "error: {}",
                 client_ip_.c_str(), client_port_, from_mqtt_string(topic), subscribe_ret);
             if (admitted_durable) {
               DurableStore::await(admitted);
               if (admitted.ok) {
                 auto* store = session_manager_->durable_store();
                 auto restored = existed
-                    ? store->subscribe(from_mqtt_string(client_id_), durable_epoch_,
-                                       from_mqtt_string(topic), previous_record)
-                    : store->unsubscribe(from_mqtt_string(client_id_), durable_epoch_,
-                                         from_mqtt_string(topic));
+                                    ? store->subscribe(from_mqtt_string(client_id_), durable_epoch_,
+                                                       from_mqtt_string(topic), previous_record)
+                                    : store->unsubscribe(from_mqtt_string(client_id_),
+                                                         durable_epoch_, from_mqtt_string(topic));
                 if (!restored.ok) {
                   if (socket_)
                     socket_->close();
@@ -1963,7 +2053,8 @@ int MQTTProtocolHandler::handle_subscribe(const SubscribePacket* packet)
           if (retain_handling_delivers(granted.retain_handling, existed))
             matched = session_manager_->match_retained(from_mqtt_string(topic));
           LOG_DEBUG(
-              "Successfully registered subscription with session manager for client {}:{}, topic: {}",
+              "Successfully registered subscription with session manager for client {}:{}, topic: "
+              "{}",
               client_ip_.c_str(), client_port_, from_mqtt_string(topic));
           break;
         }
@@ -2009,34 +2100,32 @@ int MQTTProtocolHandler::handle_subscribe(const SubscribePacket* packet)
 
 int MQTTProtocolHandler::send_data_with_lock(const char* data, size_t size, int timeout_ms)
 {
-  return send_parts_with_lock(reinterpret_cast<const uint8_t*>(data), size, nullptr, 0,
-                              timeout_ms);
+  return send_parts_with_lock(reinterpret_cast<const uint8_t*>(data), size, nullptr, 0, timeout_ms);
 }
 
 int MQTTProtocolHandler::send_parts_with_lock(const uint8_t* head, size_t head_size,
-                                              const uint8_t* body, size_t body_size,
-                                              int timeout_ms)
+                                              const uint8_t* body, size_t body_size, int timeout_ms)
 {
+  int ret = MQ_SUCCESS;
+  bool finished = false;
   if (!socket_ || !head || head_size == 0 || (body_size > 0 && !body) ||
       head_size + body_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
     LOG_ERROR("Invalid parameters for send_parts_with_lock: socket={}, head={}, size={}+{}",
               socket_ ? "valid" : "null", head ? "valid" : "null", head_size, body_size);
-    return MQ_ERR_INVALID_ARGS;
+    ret = MQ_ERR_INVALID_ARGS;
+    finished = true;
   }
+
   const size_t size = head_size + body_size;
-
-  // 尝试在超时时间内获取写入锁
-  auto start_time = std::chrono::steady_clock::now();
-
-  while (true) {
-    // 尝试获取锁
+  const auto start_time = std::chrono::steady_clock::now();
+  while (!finished) {
     bool expected = false;
     if (write_lock_acquired_.compare_exchange_weak(expected, true)) {
-      // 成功获取锁，执行发送操作
-      const int result = socket_->send_parts(head, static_cast<int>(head_size), body,
-                                             static_cast<int>(body_size));
+      const int result =
+          socket_->send_parts(head, static_cast<int>(head_size), body, static_cast<int>(body_size));
+      const bool blocked = socket_->take_send_blocked();
+      finish_queue_send(result, blocked);
 
-      // 释放锁并通知等待的协程
       write_lock_acquired_.store(false);
       write_lock_condition_.broadcast();
 
@@ -2053,32 +2142,28 @@ int MQTTProtocolHandler::send_parts_with_lock(const uint8_t* head, size_t head_s
         LOG_DEBUG("Successfully sent {} bytes to client {}:{}", size, client_ip_.c_str(),
                   client_port_);
       }
-
-      return result;
-    }
-
-    // 锁被占用，检查是否超时
-    if (timeout_ms > 0) {
-      std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-      int64_t elapsed =
+      ret = result;
+      finished = true;
+    } else if (timeout_ms > 0) {
+      const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+      const int64_t elapsed =
           std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count();
-
       if (elapsed >= timeout_ms) {
         LOG_WARN("Failed to acquire write lock within {}ms for client {}:{}", timeout_ms,
                  client_ip_.c_str(), client_port_);
-        return MQ_ERR_TIMEOUT;
-      }
-
-      // 等待锁释放信号，剩余时间
-      int remaining_time = timeout_ms - static_cast<int>(elapsed);
-      if (remaining_time > 0) {
-        write_lock_condition_.wait(std::min(remaining_time, 100));  // 最多等待100ms
+        ret = MQ_ERR_TIMEOUT;
+        finished = true;
+      } else {
+        const int remaining_time = timeout_ms - static_cast<int>(elapsed);
+        if (remaining_time > 0) {
+          write_lock_condition_.wait(std::min(remaining_time, 100));
+        }
       }
     } else {
-      // 无超时限制，等待锁释放信号
-      write_lock_condition_.wait(100);  // 每100ms检查一次
+      write_lock_condition_.wait(100);
     }
   }
+  return ret;
 }
 
 int MQTTProtocolHandler::send_connack(ReasonCode reason_code, bool session_present)
@@ -2109,7 +2194,8 @@ int MQTTProtocolHandler::send_connack(ReasonCode reason_code, bool session_prese
     packet->properties.has_session_expiry_interval = true;
     packet->properties.session_expiry_interval = session_expiry_interval_;
     if (durable_gap_) {
-      packet->properties.user_properties.emplace_back(to_mqtt_string("mqtts-overflow-from", allocator_),
+      packet->properties.user_properties.emplace_back(
+          to_mqtt_string("mqtts-overflow-from", allocator_),
           to_mqtt_string(std::to_string(durable_gap_), allocator_));
     }
   }
@@ -2256,8 +2342,7 @@ int MQTTProtocolHandler::send_auth(ReasonCode reason_code)
 }
 
 int MQTTProtocolHandler::add_subscription(const MQTTString& topic,
-                                           const SubscriptionOptions& options,
-                                           bool* already_present)
+                                          const SubscriptionOptions& options, bool* already_present)
 {
   int ret = MQ_SUCCESS;
 
@@ -2539,13 +2624,15 @@ void MQTTProtocolHandler::cleanup_session_registration(const char* context)
   }
   if (connected_ && session_manager_ && !client_id_.empty()) {
     // 通知路由器客户端断开连接
-    MQTTString disconnect_reason(context ? context : "normal disconnect", MQTTStrAllocator(allocator_));
-    int router_ret = session_manager_->notify_router_client_disconnect(client_id_, disconnect_reason);
+    MQTTString disconnect_reason(context ? context : "normal disconnect",
+                                 MQTTStrAllocator(allocator_));
+    int router_ret =
+        session_manager_->notify_router_client_disconnect(client_id_, disconnect_reason);
     if (router_ret != MQ_SUCCESS) {
-      LOG_DEBUG("Failed to notify router about client disconnect: {}, error: {}", 
+      LOG_DEBUG("Failed to notify router about client disconnect: {}, error: {}",
                 from_mqtt_string(client_id_), router_ret);
     } else {
-      LOG_DEBUG("Successfully notified router about client disconnect: {}", 
+      LOG_DEBUG("Successfully notified router about client disconnect: {}",
                 from_mqtt_string(client_id_));
     }
 
@@ -2563,7 +2650,8 @@ void MQTTProtocolHandler::cleanup_session_registration(const char* context)
     int ret = ours ? session_manager_->unregister_session(client_id_) : MQ_SUCCESS;
     // A replacement on another event thread still leaves our old local entry.
     // Remove it before this handler is freed, without touching the new index.
-    if (!ours && local_ours) ret = local->unregister_handler(client_id_);
+    if (!ours && local_ours)
+      ret = local->unregister_handler(client_id_);
     if (ret != 0) {
       LOG_WARN("Failed to unregister session for client {} {}, error: {}",
                from_mqtt_string(client_id_), context ? context : "", ret);
@@ -2606,8 +2694,8 @@ int MQTTProtocolHandler::register_session_with_manager()
 
 int MQTTProtocolHandler::close_for_memory_budget()
 {
-  LOG_WARN("Client {}:{} exceeded its {} byte memory budget, closing",
-           client_ip_.c_str(), client_port_, allocator_->get_memory_limit());
+  LOG_WARN("Client {}:{} exceeded its {} byte memory budget, closing", client_ip_.c_str(),
+           client_port_, allocator_->get_memory_limit());
   try {
     return close_for_flow(ReasonCode::QuotaExceeded, MQ_ERR_MEMORY_ALLOC);
   } catch (const std::bad_alloc&) {
@@ -2654,11 +2742,16 @@ int MQTTProtocolHandler::deliver_publish(const MQTTString& topic, const MQTTByte
   if (auth_manager_) {
     auth::AuthResult allowed = auth::AuthResult::ACCESS_DENIED;
     if (current_auth_context_) {
-      if (pending) auth_manager_->check_delivery(*current_auth_context_, topic, *pending, allowed);
-      else auth_manager_->check_topic_access(*current_auth_context_, topic, auth::Permission::READ, allowed);
+      if (pending)
+        auth_manager_->check_delivery(*current_auth_context_, topic, *pending, allowed);
+      else
+        auth_manager_->check_topic_access(*current_auth_context_, topic, auth::Permission::READ,
+                                          allowed);
     }
-    if (allowed == auth::AuthResult::PENDING) return MQ_ERR_AUTH_PENDING;
-    if (allowed != auth::AuthResult::SUCCESS) return MQ_ERR_CONNECT_NOT_AUTHORIZED;
+    if (allowed == auth::AuthResult::PENDING)
+      return MQ_ERR_AUTH_PENDING;
+    if (allowed != auth::AuthResult::SUCCESS)
+      return MQ_ERR_CONNECT_NOT_AUTHORIZED;
   }
 
   // The payload is never copied into the receiver's budget: only the header is
@@ -2716,8 +2809,8 @@ int MQTTProtocolHandler::deliver_publish(const MQTTString& topic, const MQTTByte
                                             payload.size(), header);
     if (ret != 0) {
       release_outbound_packet_id(allocated_id);
-      LOG_ERROR("Failed to serialize PUBLISH packet for client {}:{}, error: {}", client_ip_.c_str(),
-                client_port_, ret);
+      LOG_ERROR("Failed to serialize PUBLISH packet for client {}:{}, error: {}",
+                client_ip_.c_str(), client_port_, ret);
       return ret;
     }
   }
@@ -2749,6 +2842,81 @@ int MQTTProtocolHandler::send_publish(const PublishPacket& packet)
 {
   return send_publish(packet.topic_name, packet.payload, packet.qos, packet.retain, packet.dup,
                       packet.properties);
+}
+
+int MQTTProtocolHandler::try_send_publish_qos0(const MQTTString& topic,
+                                               const MQTTByteVector& payload, bool retain,
+                                               const Properties& properties)
+{
+  int ret = MQ_SUCCESS;
+  if (!supports_direct_qos0()) {
+    ret = MQ_ERR_SOCKET_TIMEOUT;
+  } else if (auth_manager_) {
+    auth::AuthResult allowed = auth::AuthResult::ACCESS_DENIED;
+    if (current_auth_context_) {
+      auth_manager_->check_topic_access(*current_auth_context_, topic, auth::Permission::READ,
+                                        allowed);
+    }
+    if (allowed == auth::AuthResult::PENDING) {
+      ret = MQ_ERR_AUTH_PENDING;
+    } else if (allowed != auth::AuthResult::SUCCESS) {
+      ret = MQ_ERR_CONNECT_NOT_AUTHORIZED;
+    }
+  }
+  if (MQ_SUCC(ret) && (!socket_ || !parser_)) {
+    ret = MQ_ERR_SOCKET;
+  }
+  if (MQ_SUCC(ret) && qos0_header_ == NULL) {
+    ret = MQ_ERR_MEMORY_ALLOC;
+  }
+  if (MQ_SUCC(ret)) {
+    bool expected = false;
+    if (!write_lock_acquired_.compare_exchange_strong(expected, true)) {
+      ret = MQ_ERR_SOCKET_TIMEOUT;
+    } else {
+      const Properties* outbound = &properties;
+      qos0_header_->clear();
+      ret = parser_->serialize_publish_header(topic, 0, retain, false, 0, *outbound, payload.size(),
+                                              *qos0_header_);
+      if (ret != 0 && ret != MQ_ERR_PACKET_TOO_LARGE) {
+        LOG_ERROR("Failed to serialize PUBLISH packet for client {}:{}, error: {}",
+                  client_ip_.c_str(), client_port_, ret);
+      }
+      size_t wire_size = qos0_header_->size() + payload.size();
+      if (MQ_SUCC(ret) && outbound_exceeds_client_maximum(wire_size)) {
+        Properties trimmed(allocator_);
+        trimmed = properties;
+        omit_optional_outbound_properties(trimmed);
+        outbound = &trimmed;
+        ret = parser_->serialize_publish_header(topic, 0, retain, false, 0, *outbound,
+                                                payload.size(), *qos0_header_);
+        wire_size = qos0_header_->size() + payload.size();
+      }
+      if (ret == MQ_ERR_PACKET_TOO_LARGE || outbound_exceeds_client_maximum(wire_size) ||
+          wire_size > maximum_packet_size_) {
+        if (session_manager_) {
+          session_manager_->note_outbound_packet_size_drop();
+        }
+        ret = MQ_ERR_PACKET_DROPPED;
+      } else if (MQ_SUCC(ret)) {
+        const int result =
+            socket_->try_send_parts(qos0_header_->data(), static_cast<int>(qos0_header_->size()),
+                                    payload.data(), static_cast<int>(payload.size()));
+        const bool blocked = socket_->take_send_blocked();
+        finish_queue_send(result, blocked);
+        if (result == 0) {
+          if (session_manager_) {
+            session_manager_->note_bytes_sent(wire_size);
+            session_manager_->note_publish_sent(payload.size());
+          }
+        }
+        ret = result;
+      }
+      write_lock_acquired_.store(false);
+      write_lock_condition_.broadcast();
+    }
+  }
+  return ret;
 }
 
 void MQTTProtocolHandler::pump_durable()
@@ -2880,8 +3048,8 @@ void MQTTProtocolHandler::pump_durable()
         packet->qos = 1;
         packet->dup = delivery.dup;
         if (delivery.expires)
-          packet->properties.message_expiry_interval =
-              uint32_t(std::max<int64_t>(0, (delivery.expires - DurableStore::now_ms() + 999) / 1000));
+          packet->properties.message_expiry_interval = uint32_t(
+              std::max<int64_t>(0, (delivery.expires - DurableStore::now_ms() + 999) / 1000));
         MQTTParser encoder(&delivery_allocator);
         encoder.set_protocol_version_hint(negotiated_protocol_version_);
         MQTTBuffer output(&delivery_allocator);
@@ -2901,8 +3069,10 @@ void MQTTProtocolHandler::pump_durable()
             break;
           continue;
         }
-        if (!store->begin_delivery(from_mqtt_string(client_id_), durable_epoch_,
-                                   delivery.sequence, delivery.packet_id).ok) {
+        if (!store
+                 ->begin_delivery(from_mqtt_string(client_id_), durable_epoch_, delivery.sequence,
+                                  delivery.packet_id)
+                 .ok) {
           socket_->close();
           durable_running_ = false;
           break;

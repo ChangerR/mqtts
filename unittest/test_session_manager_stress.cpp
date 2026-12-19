@@ -424,6 +424,73 @@ TEST_F(SessionManagerStressTest, MemoryUsageAccuracy)
   }
 }
 
+TEST_F(SessionManagerStressTest, QueueAccountingBalanced)
+{
+  MQTTAllocator* alloc = root_allocator_;
+  MQTTString topic("acct", MQTTStrAllocator(alloc));
+  MQTTSTLAllocator<uint8_t> bytes(alloc);
+  MQTTByteVector payload(bytes);
+  payload.push_back('x');
+  MQTTString sender("pub", MQTTStrAllocator(alloc));
+  Properties props;
+  SharedMessageContentPtr content(
+      new SharedMessageContent(topic, payload, 0, false, false, props, sender, alloc));
+  ASSERT_TRUE(content.is_valid());
+
+  ThreadLocalSessionManager manager(std::this_thread::get_id());
+  manager.set_queue_limits(2, 4);
+  std::vector<std::shared_ptr<SessionQueueBudget>> budgets;
+  for (int i = 0; i < 3; ++i) {
+    budgets.push_back(std::shared_ptr<SessionQueueBudget>(new SessionQueueBudget()));
+  }
+  MQTTString first_client("c0", MQTTStrAllocator(alloc));
+  EXPECT_EQ(manager.enqueue_shared_message(content, first_client, budgets[0]), MQ_SUCCESS);
+  EXPECT_EQ(manager.enqueue_shared_message(content, first_client, budgets[0]), MQ_SUCCESS);
+  EXPECT_EQ(manager.enqueue_shared_message(content, first_client, budgets[0]), MQ_ERR_QUEUE_FULL);
+  EXPECT_EQ(budgets[0]->queued.load(), 2u);
+  EXPECT_EQ(manager.queued_total(), 2u);
+
+  MQTTString second_client("c1", MQTTStrAllocator(alloc));
+  MQTTString third_client("c2", MQTTStrAllocator(alloc));
+  EXPECT_EQ(manager.enqueue_shared_message(content, second_client, budgets[1]), MQ_SUCCESS);
+  EXPECT_EQ(manager.enqueue_shared_message(content, third_client, budgets[2]), MQ_SUCCESS);
+  EXPECT_EQ(manager.enqueue_shared_message(content, second_client, budgets[1]), MQ_ERR_QUEUE_FULL);
+  EXPECT_EQ(manager.queued_total(), 4u);
+
+  manager.process_pending_messages_nowait(100);
+  EXPECT_EQ(manager.queued_total(), 0u);
+  for (size_t i = 0; i < budgets.size(); ++i) {
+    EXPECT_EQ(budgets[i]->queued.load(), 0u);
+  }
+
+  manager.set_queue_limits(8, 16);
+  std::mt19937 rng(10);
+  std::vector<MQTTString> clients;
+  clients.push_back(first_client);
+  clients.push_back(second_client);
+  clients.push_back(third_client);
+  for (int step = 0; step < 10000; ++step) {
+    const int op = static_cast<int>(rng() % 4);
+    const size_t index = static_cast<size_t>(rng() % budgets.size());
+    if (op == 0 || op == 3) {
+      manager.enqueue_shared_message(content, clients[index], budgets[index]);
+    } else if (op == 1) {
+      manager.process_pending_messages_nowait(16);
+    } else {
+      manager.process_pending_messages_nowait(100000);
+      for (size_t i = 0; i < budgets.size(); ++i) {
+        EXPECT_EQ(budgets[i]->queued.load(), 0u);
+      }
+      budgets[index].reset(new SessionQueueBudget());
+    }
+  }
+  manager.process_pending_messages_nowait(100000);
+  EXPECT_EQ(manager.queued_total(), 0u);
+  for (size_t i = 0; i < budgets.size(); ++i) {
+    EXPECT_EQ(budgets[i]->queued.load(), 0u);
+  }
+}
+
 int main(int argc, char** argv)
 {
   ::testing::InitGoogleTest(&argc, argv);

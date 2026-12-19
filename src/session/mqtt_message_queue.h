@@ -7,9 +7,28 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include "mqtt_parser.h"
 
 namespace mqtt {
+
+class ThreadLocalSessionManager;
+
+// 写阻塞持续不到这个时间，只当作瞬时 EAGAIN。健康订阅者继续走背压，不关配额等待。
+const int kTransientStallGraceMs = 20;
+
+// 一个会话已入队未完成的消息数，以及最近一次被判定为慢消费者的时刻。
+// queued 与 last_stall_ms 可被发布线程和会话所属线程同时访问，只用 relaxed/acquire/release。
+struct SessionQueueBudget
+{
+  std::atomic<uint32_t> queued;
+  std::atomic<int64_t> last_stall_ms;
+  // 一次 send 已经进了 EAGAIN 等待、还没返回。发布线程读它，避免 100ms 窗口在同一次等待里过期。
+  std::atomic<int> send_blocked;
+  // 这次写阻塞开始的时刻。0 表示当前没有未结束的阻塞。
+  std::atomic<int64_t> stall_started_ms;
+  SessionQueueBudget() : queued(0), last_stall_ms(0), send_blocked(0), stall_started_ms(0) {}
+};
 
 /**
  * @brief 共享的消息内容（不包含session特定信息）
@@ -166,6 +185,11 @@ struct PendingMessageInfo
   SharedMessageContentPtr content;                     // 共享的消息内容
   MQTTString target_client_id;                         // 目标客户端ID
   std::chrono::steady_clock::time_point enqueue_time;  // 入队时间戳
+  std::shared_ptr<SessionQueueBudget> budget;          // 目标会话配额，可空
+  // 拷贝不带走配额，移动才转移。析构时若仍持有则经函数指针归还，不额外分配。
+  bool quota_held;
+  ThreadLocalSessionManager* quota_owner;
+  void (*quota_release)(PendingMessageInfo*);
 
   // 构造函数 - 从消息基本信息创建
   PendingMessageInfo(const MQTTString& topic, const MQTTByteVector& payload, uint8_t qos,
@@ -173,7 +197,10 @@ struct PendingMessageInfo
                      const MQTTString& sender_id, const MQTTString& target_id)
       : content(new SharedMessageContent(topic, payload, qos, retain, dup, properties, sender_id)),
         target_client_id(target_id),
-        enqueue_time(std::chrono::steady_clock::now())
+        enqueue_time(std::chrono::steady_clock::now()),
+        quota_held(false),
+        quota_owner(NULL),
+        quota_release(NULL)
   {
   }
 
@@ -181,8 +208,84 @@ struct PendingMessageInfo
   PendingMessageInfo(const SharedMessageContentPtr& shared_content, const MQTTString& target_id)
       : content(shared_content),
         target_client_id(target_id),
-        enqueue_time(std::chrono::steady_clock::now())
+        enqueue_time(std::chrono::steady_clock::now()),
+        quota_held(false),
+        quota_owner(NULL),
+        quota_release(NULL)
   {
+  }
+
+  PendingMessageInfo(const PendingMessageInfo& other)
+      : content(other.content),
+        target_client_id(other.target_client_id),
+        enqueue_time(other.enqueue_time),
+        budget(other.budget),
+        quota_held(false),
+        quota_owner(NULL),
+        quota_release(NULL)
+  {
+  }
+
+  PendingMessageInfo& operator=(const PendingMessageInfo& other)
+  {
+    if (this != &other) {
+      release_quota();
+      content = other.content;
+      target_client_id = other.target_client_id;
+      enqueue_time = other.enqueue_time;
+      budget = other.budget;
+      quota_held = false;
+      quota_owner = NULL;
+      quota_release = NULL;
+    }
+    return *this;
+  }
+
+  PendingMessageInfo(PendingMessageInfo&& other)
+      : content(std::move(other.content)),
+        target_client_id(std::move(other.target_client_id)),
+        enqueue_time(other.enqueue_time),
+        budget(std::move(other.budget)),
+        quota_held(false),
+        quota_owner(NULL),
+        quota_release(NULL)
+  {
+    quota_held = other.quota_held;
+    quota_owner = other.quota_owner;
+    quota_release = other.quota_release;
+    other.quota_held = false;
+    other.quota_owner = NULL;
+    other.quota_release = NULL;
+  }
+
+  PendingMessageInfo& operator=(PendingMessageInfo&& other)
+  {
+    if (this != &other) {
+      release_quota();
+      content = std::move(other.content);
+      target_client_id = std::move(other.target_client_id);
+      enqueue_time = other.enqueue_time;
+      budget = std::move(other.budget);
+      quota_held = other.quota_held;
+      quota_owner = other.quota_owner;
+      quota_release = other.quota_release;
+      other.quota_held = false;
+      other.quota_owner = NULL;
+      other.quota_release = NULL;
+    }
+    return *this;
+  }
+
+  ~PendingMessageInfo() { release_quota(); }
+
+  void release_quota()
+  {
+    if (quota_held && quota_release != NULL) {
+      quota_held = false;
+      quota_release(this);
+      quota_owner = NULL;
+      quota_release = NULL;
+    }
   }
 
   // 获取基本信息

@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -18,6 +19,7 @@ namespace mqtt {
 
 class TopicTreeNode;
 class IntermediateNode;
+struct TopicMatchResult;
 
 void intrusive_ptr_add_ref(TopicTreeNode* node);
 void intrusive_ptr_release(TopicTreeNode* node);
@@ -32,10 +34,7 @@ class TopicTreeNodePtr
  public:
   TopicTreeNodePtr() : node_(nullptr) {}
 
-  explicit TopicTreeNodePtr(TopicTreeNode* node) : node_(node)
-  {
-    intrusive_ptr_add_ref(node_);
-  }
+  explicit TopicTreeNodePtr(TopicTreeNode* node) : node_(node) { intrusive_ptr_add_ref(node_); }
 
   TopicTreeNodePtr(const TopicTreeNodePtr& other) : node_(other.node_)
   {
@@ -47,10 +46,7 @@ class TopicTreeNodePtr
     other.node_ = nullptr;
   }
 
-  ~TopicTreeNodePtr()
-  {
-    intrusive_ptr_release(node_);
-  }
+  ~TopicTreeNodePtr() { intrusive_ptr_release(node_); }
 
   TopicTreeNodePtr& operator=(TopicTreeNodePtr other) noexcept
   {
@@ -65,10 +61,7 @@ class TopicTreeNodePtr
     return ptr;
   }
 
-  void swap(TopicTreeNodePtr& other) noexcept
-  {
-    std::swap(node_, other.node_);
-  }
+  void swap(TopicTreeNodePtr& other) noexcept { std::swap(node_, other.node_); }
 
   TopicTreeNode* get() const { return node_; }
   TopicTreeNode* operator->() const { return node_; }
@@ -107,7 +100,8 @@ struct SubscriberInfo
 
   explicit SubscriberInfo(MQTTAllocator* allocator = nullptr);
   SubscriberInfo(const MQTTString& id, uint8_t q, MQTTAllocator* allocator);
-  SubscriberInfo(const MQTTString& id, const SubscriptionOptions& options, MQTTAllocator* allocator);
+  SubscriberInfo(const MQTTString& id, const SubscriptionOptions& options,
+                 MQTTAllocator* allocator);
 
   bool operator==(const SubscriberInfo& other) const;
 };
@@ -135,6 +129,7 @@ class TopicTreeNode
   int get_child(const MQTTString& level, TopicTreeNodePtr& child) const;
   int get_children(TopicTreeChildrenMap& children) const;
   int get_subscribers(SubscriberSet& subscribers) const;
+  int append_subscribers(TopicMatchResult& result) const;
   int has_subscribers(bool& has_subs) const;
   int has_children(bool& has_childs) const;
 
@@ -213,6 +208,13 @@ class ConcurrentTopicTree
   int unsubscribe(const MQTTString& topic_filter, const MQTTString& client_id);
   int unsubscribe_all(const MQTTString& client_id);
   int find_subscribers(const MQTTString& topic, TopicMatchResult& result) const;
+  uint64_t match_generation() const { return match_generation_.load(std::memory_order_acquire); }
+  uint64_t instance_id() const { return instance_id_; }
+  // 写进行中 generation 为奇数。读者只在偶数且前后不变时采用结果。
+  bool match_snapshot_stable(uint64_t generation) const
+  {
+    return (generation & 1ULL) == 0 && match_generation() == generation;
+  }
   int get_total_subscribers(size_t& total_count) const;
   int get_total_nodes(size_t& total_count) const;
   int cleanup_empty_nodes(size_t& cleaned_count);
@@ -227,7 +229,11 @@ class ConcurrentTopicTree
   TopicTreeNodePtr root_;
   mutable std::atomic<size_t> total_subscribers_;
   mutable std::atomic<size_t> total_nodes_;
+  std::atomic<uint64_t> match_generation_;
+  uint64_t instance_id_;
   mutable std::mutex node_creation_mutex_;
+  // 订阅变更串行推进 generation，避免两个写者把奇数加成偶数。
+  mutable std::mutex match_write_mutex_;
   MQTTString single_level_wildcard_;
   MQTTString multi_level_wildcard_;
   MQTTString empty_path_;
@@ -240,9 +246,10 @@ class ConcurrentTopicTree
                                  TopicMatchResult& result) const;
   int add_subscriber_to_node(const TopicTreeNodePtr& node, const SubscriberInfo& subscriber);
   int remove_subscriber_from_node(const TopicTreeNodePtr& node, const MQTTString& client_id);
+  void begin_match_write();
+  void end_match_write();
   int collect_client_subscriptions(const TopicTreeNodePtr& node, const MQTTString& current_path,
-                                   const MQTTString& client_id,
-                                   TopicTreeLevelVector& result) const;
+                                   const MQTTString& client_id, TopicTreeLevelVector& result) const;
   int cleanup_empty_nodes_recursive(const TopicTreeNodePtr& node, const MQTTString& path,
                                     bool& should_delete);
 };

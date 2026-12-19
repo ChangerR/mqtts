@@ -7,11 +7,13 @@
 namespace mqtt {
 namespace {
 
+std::atomic<uint64_t> g_topic_tree_instance_id(1);
+
 TopicTreeChildrenMap make_children_map(MQTTAllocator* allocator)
 {
-  return TopicTreeChildrenMap(0, std::hash<MQTTString>(), std::equal_to<MQTTString>(),
-                              TopicTreeAllocator<std::pair<const MQTTString, TopicTreeNodePtr>>(
-                                  allocator));
+  return TopicTreeChildrenMap(
+      0, std::hash<MQTTString>(), std::equal_to<MQTTString>(),
+      TopicTreeAllocator<std::pair<const MQTTString, TopicTreeNodePtr>>(allocator));
 }
 
 SubscriberSet make_subscriber_set(MQTTAllocator* allocator)
@@ -434,9 +436,8 @@ int TopicTreeNode::get_children(TopicTreeChildrenMap& children) const
     MQTTAllocator* allocator = container_allocator(children);
     children.clear();
     for (const auto& child_pair : *children_ptr) {
-      auto insert_result =
-          children.insert(std::make_pair(clone_to_tree_string(child_pair.first, allocator),
-                                         child_pair.second));
+      auto insert_result = children.insert(
+          std::make_pair(clone_to_tree_string(child_pair.first, allocator), child_pair.second));
       if (!insert_result.second) {
         insert_result.first->second = child_pair.second;
       }
@@ -465,6 +466,27 @@ int TopicTreeNode::get_subscribers(SubscriberSet& subscribers) const
   }
 
   intrusive_ptr_release(node);
+  return ret;
+}
+
+int TopicTreeNode::append_subscribers(TopicMatchResult& result) const
+{
+  int ret = MQ_SUCCESS;
+  IntermediateNode* node = get_intermediate_node();
+  if (MQ_ISNULL(node)) {
+    ret = MQ_ERR_INTERNAL;
+  } else {
+    const SubscriberSet* subscribers_ptr = nullptr;
+    ret = node->get_subscribers(subscribers_ptr);
+    if (MQ_SUCC(ret)) {
+      MQTTAllocator* result_allocator = container_allocator(result.subscribers);
+      for (const auto& subscriber : *subscribers_ptr) {
+        result.subscribers.push_back(copy_subscriber(subscriber, result_allocator));
+        ++result.total_count;
+      }
+    }
+    intrusive_ptr_release(node);
+  }
   return ret;
 }
 
@@ -521,6 +543,8 @@ ConcurrentTopicTree::ConcurrentTopicTree(MQTTAllocator* allocator)
       root_(),
       total_subscribers_(0),
       total_nodes_(0),
+      match_generation_(0),
+      instance_id_(g_topic_tree_instance_id.fetch_add(1, std::memory_order_relaxed)),
       single_level_wildcard_("+", MQTTStrAllocator(allocator)),
       multi_level_wildcard_("#", MQTTStrAllocator(allocator)),
       empty_path_(MQTTStrAllocator(allocator))
@@ -540,7 +564,8 @@ ConcurrentTopicTree::ConcurrentTopicTree(MQTTAllocator* allocator)
 
 ConcurrentTopicTree::~ConcurrentTopicTree() {}
 
-int ConcurrentTopicTree::split_topic_levels(const MQTTString& topic, TopicTreeLevelVector& levels) const
+int ConcurrentTopicTree::split_topic_levels(const MQTTString& topic,
+                                            TopicTreeLevelVector& levels) const
 {
   int ret = 0;
   levels.clear();
@@ -642,117 +667,150 @@ int ConcurrentTopicTree::get_or_create_node(const TopicTreeLevelVector& levels,
   return MQ_SUCCESS;
 }
 
+void ConcurrentTopicTree::begin_match_write()
+{
+  match_write_mutex_.lock();
+  match_generation_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void ConcurrentTopicTree::end_match_write()
+{
+  match_generation_.fetch_add(1, std::memory_order_release);
+  match_write_mutex_.unlock();
+}
+
 int ConcurrentTopicTree::add_subscriber_to_node(const TopicTreeNodePtr& node,
                                                 const SubscriberInfo& subscriber)
 {
+  int ret = MQ_SUCCESS;
   int retry_count = 0;
   const int max_retries = 100;
+  bool done = false;
 
-  while (retry_count < max_retries) {
+  while (!done && retry_count < max_retries) {
     IntermediateNode* old_node = node->get_intermediate_node();
     if (MQ_ISNULL(old_node)) {
-      return MQ_ERR_INTERNAL;
-    }
-
-    const SubscriberSet* existing_subscribers = nullptr;
-    int ret = old_node->get_subscribers(existing_subscribers);
-    if (MQ_FAIL(ret)) {
-      intrusive_ptr_release(old_node);
-      return ret;
-    }
-
-    bool already_exists =
-        existing_subscribers && existing_subscribers->find(subscriber) != existing_subscribers->end();
-
-    IntermediateNode* new_node = nullptr;
-    ret = old_node->clone(new_node);
-    if (MQ_FAIL(ret)) {
-      intrusive_ptr_release(old_node);
-      return ret;
-    }
-
-    ret = new_node->add_subscriber(subscriber);
-    if (MQ_FAIL(ret)) {
-      intrusive_ptr_release(old_node);
-      destroy_intermediate_node(new_node);
-      return ret;
-    }
-
-    if (node->compare_and_swap_intermediate_node(old_node, new_node)) {
-      intrusive_ptr_release(old_node);
-      if (!already_exists) {
-        total_subscribers_.fetch_add(1, std::memory_order_relaxed);
+      ret = MQ_ERR_INTERNAL;
+      done = true;
+    } else {
+      const SubscriberSet* existing_subscribers = nullptr;
+      ret = old_node->get_subscribers(existing_subscribers);
+      if (MQ_FAIL(ret)) {
+        intrusive_ptr_release(old_node);
+        done = true;
+      } else {
+        const bool already_exists =
+            existing_subscribers &&
+            existing_subscribers->find(subscriber) != existing_subscribers->end();
+        IntermediateNode* new_node = nullptr;
+        ret = old_node->clone(new_node);
+        if (MQ_FAIL(ret)) {
+          intrusive_ptr_release(old_node);
+          done = true;
+        } else {
+          ret = new_node->add_subscriber(subscriber);
+          if (MQ_FAIL(ret)) {
+            intrusive_ptr_release(old_node);
+            destroy_intermediate_node(new_node);
+            done = true;
+          } else {
+            begin_match_write();
+            if (node->compare_and_swap_intermediate_node(old_node, new_node)) {
+              intrusive_ptr_release(old_node);
+              if (!already_exists) {
+                total_subscribers_.fetch_add(1, std::memory_order_relaxed);
+              }
+              end_match_write();
+              ret = MQ_SUCCESS;
+              done = true;
+            } else {
+              end_match_write();
+              intrusive_ptr_release(old_node);
+              destroy_intermediate_node(new_node);
+              ++retry_count;
+              if (retry_count > 10) {
+                std::this_thread::yield();
+              }
+            }
+          }
+        }
       }
-      return MQ_SUCCESS;
-    }
-
-    intrusive_ptr_release(old_node);
-    destroy_intermediate_node(new_node);
-    ++retry_count;
-    if (retry_count > 10) {
-      std::this_thread::yield();
     }
   }
 
-  return MQ_ERR_TOPIC_TREE_CONCURRENT;
+  if (!done) {
+    ret = MQ_ERR_TOPIC_TREE_CONCURRENT;
+  }
+  return ret;
 }
 
 int ConcurrentTopicTree::remove_subscriber_from_node(const TopicTreeNodePtr& node,
                                                      const MQTTString& client_id)
 {
+  int ret = MQ_SUCCESS;
   int retry_count = 0;
   const int max_retries = 100;
+  bool done = false;
 
-  while (retry_count < max_retries) {
+  while (!done && retry_count < max_retries) {
     IntermediateNode* old_node = node->get_intermediate_node();
     if (MQ_ISNULL(old_node)) {
-      return MQ_ERR_INTERNAL;
-    }
-
-    SubscriberInfo lookup(client_id, 0, allocator_);
-    const SubscriberSet* existing_subscribers = nullptr;
-    int ret = old_node->get_subscribers(existing_subscribers);
-    if (MQ_FAIL(ret)) {
-      intrusive_ptr_release(old_node);
-      return ret;
-    }
-
-    bool exists =
-        existing_subscribers && existing_subscribers->find(lookup) != existing_subscribers->end();
-    if (!exists) {
-      intrusive_ptr_release(old_node);
-      return MQ_ERR_NOT_FOUND_V2;
-    }
-
-    IntermediateNode* new_node = nullptr;
-    ret = old_node->clone(new_node);
-    if (MQ_FAIL(ret)) {
-      intrusive_ptr_release(old_node);
-      return ret;
-    }
-
-    ret = new_node->remove_subscriber(client_id);
-    if (MQ_FAIL(ret)) {
-      intrusive_ptr_release(old_node);
-      destroy_intermediate_node(new_node);
-      return ret;
-    }
-
-    if (node->compare_and_swap_intermediate_node(old_node, new_node)) {
-      intrusive_ptr_release(old_node);
-      total_subscribers_.fetch_sub(1, std::memory_order_relaxed);
-      return MQ_SUCCESS;
-    }
-
-    intrusive_ptr_release(old_node);
-    destroy_intermediate_node(new_node);
-    ++retry_count;
-    if (retry_count > 10) {
-      std::this_thread::yield();
+      ret = MQ_ERR_INTERNAL;
+      done = true;
+    } else {
+      SubscriberInfo lookup(client_id, 0, allocator_);
+      const SubscriberSet* existing_subscribers = nullptr;
+      ret = old_node->get_subscribers(existing_subscribers);
+      if (MQ_FAIL(ret)) {
+        intrusive_ptr_release(old_node);
+        done = true;
+      } else {
+        const bool exists = existing_subscribers &&
+                            existing_subscribers->find(lookup) != existing_subscribers->end();
+        if (!exists) {
+          intrusive_ptr_release(old_node);
+          ret = MQ_ERR_NOT_FOUND_V2;
+          done = true;
+        } else {
+          IntermediateNode* new_node = nullptr;
+          ret = old_node->clone(new_node);
+          if (MQ_FAIL(ret)) {
+            intrusive_ptr_release(old_node);
+            done = true;
+          } else {
+            ret = new_node->remove_subscriber(client_id);
+            if (MQ_FAIL(ret)) {
+              intrusive_ptr_release(old_node);
+              destroy_intermediate_node(new_node);
+              done = true;
+            } else {
+              begin_match_write();
+              if (node->compare_and_swap_intermediate_node(old_node, new_node)) {
+                intrusive_ptr_release(old_node);
+                total_subscribers_.fetch_sub(1, std::memory_order_relaxed);
+                end_match_write();
+                ret = MQ_SUCCESS;
+                done = true;
+              } else {
+                end_match_write();
+                intrusive_ptr_release(old_node);
+                destroy_intermediate_node(new_node);
+                ++retry_count;
+                if (retry_count > 10) {
+                  std::this_thread::yield();
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 
-  return MQ_ERR_TOPIC_TREE_CONCURRENT;
+  if (!done) {
+    ret = MQ_ERR_TOPIC_TREE_CONCURRENT;
+  }
+  return ret;
 }
 
 int ConcurrentTopicTree::subscribe(const MQTTString& topic_filter, const MQTTString& client_id,
@@ -835,123 +893,93 @@ int ConcurrentTopicTree::find_subscribers_recursive(const TopicTreeNodePtr& node
                                                     size_t level_index,
                                                     TopicMatchResult& result) const
 {
-  if (!node) {
-    return MQ_SUCCESS;
-  }
-
-  SubscriberSet subscribers = make_subscriber_set(allocator_);
-  if (level_index >= topic_levels.size()) {
-    int ret = node->get_subscribers(subscribers);
-    if (MQ_SUCC(ret)) {
-      MQTTAllocator* result_allocator = container_allocator(result.subscribers);
-      for (const auto& subscriber : subscribers) {
-        result.subscribers.push_back(copy_subscriber(subscriber, result_allocator));
-        ++result.total_count;
-      }
-    }
-
-    TopicTreeNodePtr wildcard_node;
-    ret = node->get_child(multi_level_wildcard_, wildcard_node);
-    if (ret == MQ_SUCCESS && wildcard_node) {
-      SubscriberSet wildcard_subscribers = make_subscriber_set(allocator_);
-      ret = wildcard_node->get_subscribers(wildcard_subscribers);
-      if (MQ_SUCC(ret)) {
-        MQTTAllocator* result_allocator = container_allocator(result.subscribers);
-        for (const auto& subscriber : wildcard_subscribers) {
-          result.subscribers.push_back(copy_subscriber(subscriber, result_allocator));
-          ++result.total_count;
-        }
-      }
-    }
-
-    return MQ_SUCCESS;
-  }
-
   int ret = MQ_SUCCESS;
-  const MQTTString& current_level = topic_levels[level_index];
-  // A leading '+' or '#' does not match a topic that begins with '$'.
-  const bool root_system_topic =
-      level_index == 0 && !current_level.empty() && current_level[0] == '$';
-
-  TopicTreeNodePtr exact_child;
-  ret = node->get_child(current_level, exact_child);
-  if (ret == MQ_SUCCESS && exact_child) {
-    ret = find_subscribers_recursive(exact_child, topic_levels, level_index + 1, result);
-    if (MQ_FAIL(ret)) {
-      return ret;
-    }
-  }
-
-  if (root_system_topic) {
-    return MQ_SUCCESS;
-  }
-
-  TopicTreeNodePtr single_wildcard_child;
-  ret = node->get_child(single_level_wildcard_, single_wildcard_child);
-  if (ret == MQ_SUCCESS && single_wildcard_child) {
-    ret = find_subscribers_recursive(single_wildcard_child, topic_levels, level_index + 1, result);
-    if (MQ_FAIL(ret)) {
-      return ret;
-    }
-  }
-
-  TopicTreeNodePtr multi_wildcard_child;
-  ret = node->get_child(multi_level_wildcard_, multi_wildcard_child);
-  if (ret == MQ_SUCCESS && multi_wildcard_child) {
-    SubscriberSet multi_wildcard_subscribers = make_subscriber_set(allocator_);
-    ret = multi_wildcard_child->get_subscribers(multi_wildcard_subscribers);
+  if (!node) {
+    ret = MQ_SUCCESS;
+  } else if (level_index >= topic_levels.size()) {
+    ret = node->append_subscribers(result);
     if (MQ_SUCC(ret)) {
-      MQTTAllocator* result_allocator = container_allocator(result.subscribers);
-      for (const auto& subscriber : multi_wildcard_subscribers) {
-        result.subscribers.push_back(copy_subscriber(subscriber, result_allocator));
-        ++result.total_count;
+      TopicTreeNodePtr wildcard_node;
+      ret = node->get_child(multi_level_wildcard_, wildcard_node);
+      if (ret == MQ_SUCCESS && wildcard_node) {
+        ret = wildcard_node->append_subscribers(result);
+      } else if (ret == MQ_ERR_NOT_FOUND_V2) {
+        ret = MQ_SUCCESS;
+      }
+    }
+  } else {
+    const MQTTString& current_level = topic_levels[level_index];
+    // A leading '+' or '#' does not match a topic that begins with '$'.
+    const bool root_system_topic =
+        level_index == 0 && !current_level.empty() && current_level[0] == '$';
+
+    TopicTreeNodePtr exact_child;
+    ret = node->get_child(current_level, exact_child);
+    if (ret == MQ_SUCCESS && exact_child) {
+      ret = find_subscribers_recursive(exact_child, topic_levels, level_index + 1, result);
+    } else if (MQ_SUCC(ret) || ret == MQ_ERR_NOT_FOUND_V2) {
+      ret = MQ_SUCCESS;
+    }
+
+    if (MQ_SUCC(ret) && !root_system_topic) {
+      TopicTreeNodePtr single_wildcard_child;
+      ret = node->get_child(single_level_wildcard_, single_wildcard_child);
+      if (ret == MQ_SUCCESS && single_wildcard_child) {
+        ret = find_subscribers_recursive(single_wildcard_child, topic_levels, level_index + 1,
+                                         result);
+      } else if (MQ_SUCC(ret) || ret == MQ_ERR_NOT_FOUND_V2) {
+        ret = MQ_SUCCESS;
+      }
+    }
+
+    if (MQ_SUCC(ret) && !root_system_topic) {
+      TopicTreeNodePtr multi_wildcard_child;
+      ret = node->get_child(multi_level_wildcard_, multi_wildcard_child);
+      if (ret == MQ_SUCCESS && multi_wildcard_child) {
+        ret = multi_wildcard_child->append_subscribers(result);
+      } else if (MQ_SUCC(ret) || ret == MQ_ERR_NOT_FOUND_V2) {
+        ret = MQ_SUCCESS;
       }
     }
   }
-
-  return MQ_SUCCESS;
+  return ret;
 }
 
 int ConcurrentTopicTree::find_subscribers(const MQTTString& topic, TopicMatchResult& result) const
 {
+  int ret = MQ_SUCCESS;
   try {
     if (!is_initialized()) {
-      return MQ_ERR_TOPIC_TREE;
+      ret = MQ_ERR_TOPIC_TREE;
+    } else if (topic.empty()) {
+      ret = MQ_ERR_PARAM_V2;
+    } else {
+      result.subscribers.clear();
+      result.total_count = 0;
+
+      TopicTreeLevelVector levels = make_level_vector(allocator_);
+      ret = split_topic_levels(topic, levels);
+      if (MQ_SUCC(ret)) {
+        ret = find_subscribers_recursive(root_, levels, 0, result);
+      }
+      if (MQ_SUCC(ret)) {
+        if (result.subscribers.size() > 1) {
+          std::sort(result.subscribers.begin(), result.subscribers.end(),
+                    [](const SubscriberInfo& a, const SubscriberInfo& b) {
+                      return a.client_id < b.client_id;
+                    });
+          result.subscribers.erase(
+              std::unique(result.subscribers.begin(), result.subscribers.end()),
+              result.subscribers.end());
+        }
+        result.total_count = result.subscribers.size();
+      }
     }
-
-    if (topic.empty()) {
-      return MQ_ERR_PARAM_V2;
-    }
-
-    result.subscribers.clear();
-    result.total_count = 0;
-
-    TopicTreeLevelVector levels = make_level_vector(allocator_);
-    int ret = split_topic_levels(topic, levels);
-    if (MQ_FAIL(ret)) {
-      return ret;
-    }
-
-    ret = find_subscribers_recursive(root_, levels, 0, result);
-    if (MQ_FAIL(ret)) {
-      return ret;
-    }
-
-    if (!result.subscribers.empty()) {
-      std::sort(result.subscribers.begin(), result.subscribers.end(),
-                [](const SubscriberInfo& a, const SubscriberInfo& b) {
-                  return a.client_id < b.client_id;
-                });
-      result.subscribers.erase(std::unique(result.subscribers.begin(), result.subscribers.end()),
-                               result.subscribers.end());
-      result.total_count = result.subscribers.size();
-    }
-
-    return MQ_SUCCESS;
   } catch (const std::bad_alloc&) {
     LOG_ERROR("Topic tree find_subscribers failed with std::bad_alloc");
-    return MQ_ERR_TOPIC_TREE_MEMORY_ALLOC;
+    ret = MQ_ERR_TOPIC_TREE_MEMORY_ALLOC;
   }
+  return ret;
 }
 
 int ConcurrentTopicTree::unsubscribe_all(const MQTTString& client_id)

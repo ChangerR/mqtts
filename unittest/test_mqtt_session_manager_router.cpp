@@ -794,6 +794,34 @@ TEST(OverlappingFiltersMergedOnce, SameClientDeliveredOnceAtMaxQos)
   manager->unregister_session(subscriber);
 }
 
+TEST(TopicSubscriberCache, RebindsAcrossSessionManagers)
+{
+  MQTTAllocator* allocator =
+      new MQTTAllocator("cache_rebind", MQTTMemoryTag::MEM_TAG_SESSION_MANAGER, 0);
+  MQTTString topic("cache/rebind", MQTTStrAllocator(allocator));
+  MQTTString first_id("cache-a", MQTTStrAllocator(allocator));
+  MQTTString second_id("cache-b", MQTTStrAllocator(allocator));
+
+  {
+    GlobalSessionManager first;
+    ASSERT_EQ(first.subscribe_topic(topic, first_id, 0), MQ_SUCCESS);
+    std::vector<SubscriberInfo> subscribers;
+    ASSERT_EQ(first.find_topic_subscribers(topic, subscribers), MQ_SUCCESS);
+    ASSERT_EQ(subscribers.size(), 1u);
+    EXPECT_EQ(from_mqtt_string(subscribers[0].client_id), "cache-a");
+  }
+
+  GlobalSessionManager second;
+  ASSERT_EQ(second.subscribe_topic(topic, second_id, 1), MQ_SUCCESS);
+  std::vector<SubscriberInfo> subscribers;
+  ASSERT_EQ(second.find_topic_subscribers(topic, subscribers), MQ_SUCCESS);
+  ASSERT_EQ(subscribers.size(), 1u);
+  EXPECT_EQ(from_mqtt_string(subscribers[0].client_id), "cache-b");
+  EXPECT_EQ(subscribers[0].qos, 1);
+
+  delete allocator;
+}
+
 // 主函数
 int main(int argc, char** argv)
 {

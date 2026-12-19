@@ -158,6 +158,8 @@ struct DurableStore::Impl
     bool online = false, busy = false;
     uint16_t next_packet = 1;
     size_t bytes = 0;
+    size_t ack_pending_messages_ = 0;
+    size_t ack_pending_bytes_ = 0;
     std::map<std::string, journal::StoredSubscription> subscriptions;
     std::map<int64_t, DeliveryState> pending;
     std::unordered_map<uint16_t, int64_t> packets;
@@ -478,15 +480,38 @@ struct DurableStore::Impl
       unique_bytes += message->wire.size();
     message->recipients.push_back(s);
   }
-  void drop(const std::shared_ptr<Session>& s, std::map<int64_t, DeliveryState>::iterator entry)
+  int forget_ack_pending_(const std::shared_ptr<Session>& session_, DeliveryState& delivery_)
   {
+    int ret = 0;
+    if (delivery_.ack_pending) {
+      --session_->ack_pending_messages_;
+      session_->ack_pending_bytes_ -= delivery_.message->wire.size();
+      delivery_.ack_pending = false;
+    }
+    return ret;
+  }
+  int mark_ack_pending_(const std::shared_ptr<Session>& session_, DeliveryState& delivery_)
+  {
+    int ret = 0;
+    if (!delivery_.ack_pending) {
+      delivery_.ack_pending = true;
+      ++session_->ack_pending_messages_;
+      session_->ack_pending_bytes_ += delivery_.message->wire.size();
+    }
+    return ret;
+  }
+  int drop(const std::shared_ptr<Session>& s, std::map<int64_t, DeliveryState>::iterator entry)
+  {
+    int ret = 0;
     auto& delivery = entry->second;
+    const size_t wire_size = delivery.message->wire.size();
+    ret = forget_ack_pending_(s, delivery);
     if (!--delivery.message->references) {
-      unique_bytes -= delivery.message->wire.size();
+      unique_bytes -= wire_size;
       message_expiry.erase({delivery.message->expires, delivery.message->id});
     }
-    bytes -= delivery.message->wire.size();
-    s->bytes -= delivery.message->wire.size();
+    bytes -= wire_size;
+    s->bytes -= wire_size;
     --pending;
     if (delivery.packet) {
       auto p = s->packets.find(delivery.packet);
@@ -494,6 +519,27 @@ struct DurableStore::Impl
         s->packets.erase(p);
     }
     s->pending.erase(entry);
+    return ret;
+  }
+  struct SessionBacklog
+  {
+    size_t messages = 0;
+    size_t bytes = 0;
+    bool ack_pending = false;
+  };
+  int session_backlog(const Session& s, SessionBacklog& backlog_)
+  {
+    int ret = 0;
+    backlog_.messages = s.pending.size() - s.ack_pending_messages_;
+    backlog_.bytes = s.bytes - s.ack_pending_bytes_;
+    backlog_.ack_pending = s.ack_pending_messages_ != 0;
+    return ret;
+  }
+  bool session_quota_full(size_t wire_size, const SessionBacklog& backlog)
+  {
+    return backlog.messages >= config.max_messages_per_session ||
+           wire_size > config.max_bytes_per_session ||
+           backlog.bytes > config.max_bytes_per_session - wire_size;
   }
   void erase_session(const std::shared_ptr<Session>& s)
   {
@@ -1155,10 +1201,14 @@ DurableStore::Result DurableStore::enqueue_directed(const std::string& client, u
           r->error = "empty directed publish";
           return {};
         }
-        if (s->overflow_sequence || s->pending.size() >= v.config.max_messages_per_session ||
-            wire.size() > v.config.max_bytes_per_session ||
-            s->bytes > v.config.max_bytes_per_session - wire.size())
+        Impl::SessionBacklog backlog;
+        v.session_backlog(*s, backlog);
+        if (s->overflow_sequence || v.session_quota_full(wire.size(), backlog)) {
+          // PUBACK 已收到但确认日志还没落盘时，不能把健康会话算成积压超限。
+          if (!s->overflow_sequence && backlog.ack_pending && s->online)
+            throw Deferred();
           throw journal::AdmissionFull("persistent client backlog exhausted");
+        }
         v.check_metadata(0, v.pending + 1, wire.size());
         if (v.pending >= v.config.max_messages || wire.size() > v.config.max_bytes ||
             v.bytes > v.config.max_bytes - wire.size())
@@ -1533,9 +1583,13 @@ DurableStore::Result DurableStore::publish(const std::string& topic, const std::
               throw journal::AdmissionFull("isolated session requires gap recovery");
             continue;
           }
-          const bool full = s->pending.size() >= v.config.max_messages_per_session ||
-                            wire.size() > v.config.max_bytes_per_session ||
-                            s->bytes > v.config.max_bytes_per_session - wire.size();
+          Impl::SessionBacklog backlog;
+          v.session_backlog(*s, backlog);
+          const bool full = v.session_quota_full(wire.size(), backlog);
+          if (full && backlog.ack_pending && s->online) {
+            // 快消费者已经确认，只是确认还在 fdatasync。先等落盘，再决定是否隔离。
+            throw Deferred();
+          }
           if (full) {
             if (v.config.overflow_policy == "reject")
               throw journal::AdmissionFull("persistent client backlog exhausted");
@@ -1794,7 +1848,7 @@ DurableStore::Result DurableStore::acknowledge(const std::string& client, uint64
               v.notify(s);
             },
             wait_for_commit);
-        found->second.ack_pending = true;
+        v.mark_ack_pending_(s, found->second);
         return ticket;
       },
       wait_for_commit);

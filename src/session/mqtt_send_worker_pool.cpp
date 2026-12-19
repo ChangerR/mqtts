@@ -1,11 +1,106 @@
 #include "mqtt_send_worker_pool.h"
 #include <algorithm>
+#include <utility>
 #include "logger.h"
 #include "mqtt_protocol_handler.h"
 #include "mqtt_session_info.h"
 #include "mqtt_session_manager_v2.h"
 
 namespace mqtt {
+
+WorkerSendTask::WorkerSendTask(const WorkerSendTask& other)
+    : shared_content(other.shared_content),
+      target_client_id(other.target_client_id),
+      enqueue_time(other.enqueue_time),
+      retry_after(other.retry_after),
+      authorization(other.authorization),
+      budget(other.budget),
+      backlog_key(other.backlog_key),
+      ticket(other.ticket),
+      window_delay_counted(other.window_delay_counted),
+      quota_held(false),
+      quota_owner(NULL)
+{
+}
+
+WorkerSendTask& WorkerSendTask::operator=(const WorkerSendTask& other)
+{
+  if (this != &other) {
+    if (quota_held && quota_owner != NULL) {
+      quota_held = false;
+      ThreadLocalSessionManager* owner = quota_owner;
+      quota_owner = NULL;
+      owner->release_queued(budget);
+    }
+    shared_content = other.shared_content;
+    target_client_id = other.target_client_id;
+    enqueue_time = other.enqueue_time;
+    retry_after = other.retry_after;
+    authorization = other.authorization;
+    budget = other.budget;
+    backlog_key = other.backlog_key;
+    ticket = other.ticket;
+    window_delay_counted = other.window_delay_counted;
+    quota_held = false;
+    quota_owner = NULL;
+  }
+  return *this;
+}
+
+WorkerSendTask::WorkerSendTask(WorkerSendTask&& other)
+    : shared_content(std::move(other.shared_content)),
+      target_client_id(std::move(other.target_client_id)),
+      enqueue_time(other.enqueue_time),
+      retry_after(other.retry_after),
+      authorization(std::move(other.authorization)),
+      budget(std::move(other.budget)),
+      backlog_key(std::move(other.backlog_key)),
+      ticket(other.ticket),
+      window_delay_counted(other.window_delay_counted),
+      quota_held(false),
+      quota_owner(NULL)
+{
+  quota_held = other.quota_held;
+  quota_owner = other.quota_owner;
+  other.quota_held = false;
+  other.quota_owner = NULL;
+}
+
+WorkerSendTask& WorkerSendTask::operator=(WorkerSendTask&& other)
+{
+  if (this != &other) {
+    if (quota_held && quota_owner != NULL) {
+      quota_held = false;
+      ThreadLocalSessionManager* owner = quota_owner;
+      quota_owner = NULL;
+      owner->release_queued(budget);
+    }
+    shared_content = std::move(other.shared_content);
+    target_client_id = std::move(other.target_client_id);
+    enqueue_time = other.enqueue_time;
+    retry_after = other.retry_after;
+    authorization = std::move(other.authorization);
+    budget = std::move(other.budget);
+    backlog_key = std::move(other.backlog_key);
+    ticket = other.ticket;
+    window_delay_counted = other.window_delay_counted;
+    quota_held = other.quota_held;
+    quota_owner = other.quota_owner;
+    other.quota_held = false;
+    other.quota_owner = NULL;
+  }
+  return *this;
+}
+
+WorkerSendTask::~WorkerSendTask()
+{
+  if (quota_held && quota_owner != NULL) {
+    quota_held = false;
+    ThreadLocalSessionManager* owner = quota_owner;
+    quota_owner = NULL;
+    owner->release_queued(budget);
+  }
+}
 
 SendWorkerPool::SendWorkerPool(size_t worker_count, size_t max_queue_size)
     : worker_count_(worker_count),
@@ -127,35 +222,37 @@ void SendWorkerPool::stop()
   }
 }
 
-int SendWorkerPool::submit_task(const WorkerSendTask& task)
+int SendWorkerPool::submit_task(WorkerSendTask& task)
 {
+  int ret = MQ_SUCCESS;
   if (!running_.load()) {
-    return MQ_ERR_INVALID_ARGS;
-  }
-
-  size_t worker_id = select_worker(task.get_target_client_id());
-  WorkerData* worker = workers_[worker_id].get();
-
-  {
-    CoroLockGuard lock(&worker->queue_mutex);  // 使用协程锁
-
-    if (worker->pending_count >= max_queue_size_) {
-      LOG_WARN("Worker {} queue full, dropping task for client: {}", worker_id,
-               from_mqtt_string(task.target_client_id));
-      return MQ_ERR_TIMEOUT_V2;
+    ret = MQ_ERR_INVALID_ARGS;
+  } else {
+    const size_t worker_id = select_worker(task.get_target_client_id());
+    WorkerData* worker = workers_[worker_id].get();
+    if (task.backlog_key.empty()) {
+      task.backlog_key = from_mqtt_string(task.get_target_client_id());
     }
-
-    worker->task_queue.push(task);
-    worker->task_queue.back().ticket = ++worker->next_ticket;
-    worker->client_order[from_mqtt_string(task.get_target_client_id())].push_back(worker->next_ticket);
-    ++worker->pending_count;
+    {
+      CoroLockGuard lock(&worker->queue_mutex);
+      if (worker->pending_count >= max_queue_size_) {
+        LOG_WARN("Worker {} queue full, dropping task for client: {}", worker_id, task.backlog_key);
+        ret = MQ_ERR_TIMEOUT_V2;
+      } else {
+        const uint64_t ticket = ++worker->next_ticket;
+        worker->task_queue.push(std::move(task));
+        WorkerSendTask& queued_task = worker->task_queue.back();
+        queued_task.ticket = ticket;
+        worker->client_order[queued_task.backlog_key].push_back(ticket);
+        ++worker->pending_count;
+      }
+    }
+    if (ret == MQ_SUCCESS) {
+      worker->task_available.signal();
+      total_submitted_.fetch_add(1);
+    }
   }
-
-  // 通知Worker有新任务
-  worker->task_available.signal();
-  total_submitted_.fetch_add(1);
-
-  return MQ_SUCCESS;
+  return ret;
 }
 
 size_t SendWorkerPool::free_capacity_for(const MQTTString& client_id) const
@@ -169,6 +266,11 @@ size_t SendWorkerPool::free_capacity_for(const MQTTString& client_id) const
     ret = pending >= max_queue_size_ ? 0 : max_queue_size_ - pending;
   }
   return ret;
+}
+
+size_t SendWorkerPool::worker_index_for(const MQTTString& client_id) const
+{
+  return select_worker(client_id);
 }
 
 SendWorkerPool::Statistics SendWorkerPool::get_statistics() const
@@ -202,7 +304,7 @@ void SendWorkerPool::worker_main(size_t worker_id)
     {
       CoroLockGuard lock(&worker->queue_mutex);  // 使用协程锁
       if (!worker->task_queue.empty()) {
-        task = worker->task_queue.front();
+        task = std::move(worker->task_queue.front());
         worker->task_queue.pop();
         has_task = true;
       }
@@ -211,7 +313,7 @@ void SendWorkerPool::worker_main(size_t worker_id)
     if (has_task) {
       // 处理任务
       auto start_time = std::chrono::steady_clock::now();
-      const std::string client = from_mqtt_string(task.get_target_client_id());
+      const std::string& client = task.backlog_key;
       bool behind_head = false;
       bool head_window_blocked = false;
       {
@@ -239,6 +341,12 @@ void SendWorkerPool::worker_main(size_t worker_id)
         }
         // 接收窗口堵住时不要沿用最初入队时间，否则慢确认会把还没发出的 QoS 报文判成过期。
         // 排在被窗口挡住的队头后面的任务同样还没轮到，也一起刷新。
+        if (result == MQ_ERR_INFLIGHT_WINDOW && task.budget) {
+          const int64_t now_ms =
+              std::chrono::duration_cast<std::chrono::milliseconds>(end_time.time_since_epoch())
+                  .count();
+          task.budget->last_stall_ms.store(now_ms, std::memory_order_release);
+        }
         if (result == MQ_ERR_INFLIGHT_WINDOW || (behind_head && head_window_blocked)) {
           task.enqueue_time = end_time;
         }
@@ -267,7 +375,7 @@ void SendWorkerPool::worker_main(size_t worker_id)
         --worker->pending_count;
       }
       if (session_manager_) {
-        session_manager_->on_worker_capacity_freed();
+        session_manager_->on_send_task_done(worker_id, task);
       }
 
       // 更新统计信息
@@ -298,78 +406,74 @@ void SendWorkerPool::worker_main(size_t worker_id)
 
 int SendWorkerPool::process_send_task(WorkerSendTask& task, size_t worker_id)
 {
+  int ret = MQ_SUCCESS;
   if (!session_manager_) {
     LOG_ERROR("Worker {}: session manager not available", worker_id);
-    return MQ_ERR_INVALID_STATE;
-  }
-
-  try {
-    SafeHandlerRef safe_handler = session_manager_->get_safe_handler(task.get_target_client_id());
-    if (!safe_handler.is_valid()) {
-      session_manager_->note_handler_not_found(task.get_target_client_id(),
-                                               static_cast<int>(worker_id));
-      return MQ_ERR_SESSION_INVALID_HANDLER;
-    }
-
-    // 计算任务在队列中的等待时间
-    auto now = std::chrono::steady_clock::now();
-    auto queue_time =
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - task.enqueue_time);
-
-    if (queue_time.count() > 5000) {  // 5秒超时
-      LOG_WARN("Worker {}: task expired (waited {}ms) for client: {}", worker_id,
-               queue_time.count(), from_mqtt_string(task.get_target_client_id()));
-      return MQ_ERR_TIMEOUT_V2;
-    }
-
-    // 检查任务是否有效
-    if (!task.is_valid()) {
-      LOG_ERROR("Worker {}: invalid task for client: {}", worker_id,
-                from_mqtt_string(task.target_client_id));
-      return MQ_ERR_PARAM_V2;
-    }
-
-    // 实际发送PUBLISH消息（使用共享内容）
-    MQTTProtocolHandler* handler = safe_handler.get();
-    if (task.shared_content->has_absolute_expiry) {
-      if (now >= task.shared_content->absolute_expiry) {
-        return MQ_SUCCESS;
+    ret = MQ_ERR_INVALID_STATE;
+  } else {
+    try {
+      SafeHandlerRef safe_handler = session_manager_->get_safe_handler(task.get_target_client_id());
+      if (!safe_handler.is_valid()) {
+        session_manager_->note_handler_not_found(task.get_target_client_id(),
+                                                 static_cast<int>(worker_id));
+        ret = MQ_ERR_SESSION_INVALID_HANDLER;
+      } else if (!task.is_valid()) {
+        LOG_ERROR("Worker {}: invalid task for client: {}", worker_id,
+                  from_mqtt_string(task.target_client_id));
+        ret = MQ_ERR_PARAM_V2;
+      } else {
+        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+        const int64_t queue_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - task.enqueue_time).count();
+        if (task.get_qos() == 0 && queue_ms > 5000) {
+          LOG_WARN("Worker {}: task expired (waited {}ms) for client: {}", worker_id, queue_ms,
+                   from_mqtt_string(task.get_target_client_id()));
+          session_manager_->protocol_counters().publish_target_rejects.fetch_add(
+              1, std::memory_order_relaxed);
+          ret = MQ_ERR_TIMEOUT_V2;
+        } else if (task.shared_content->has_absolute_expiry &&
+                   now >= task.shared_content->absolute_expiry) {
+          ret = MQ_SUCCESS;
+        } else {
+          if (task.shared_content->has_absolute_expiry) {
+            const int64_t remain_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          task.shared_content->absolute_expiry - now)
+                                          .count();
+            const uint32_t seconds = static_cast<uint32_t>((remain_ms + 999) / 1000);
+            task.shared_content->properties.has_message_expiry_interval = true;
+            task.shared_content->properties.message_expiry_interval = seconds == 0 ? 1 : seconds;
+          }
+          MQTTProtocolHandler* handler = safe_handler.get();
+          const int result = handler->send_publish(task.get_topic(), task.get_payload(),
+                                                   task.get_qos(), task.is_retain(), task.is_dup(),
+                                                   task.get_properties(), &task.authorization);
+          if (result == MQ_ERR_AUTH_PENDING || result == MQ_ERR_INFLIGHT_WINDOW ||
+              result == MQ_ERR_PACKET_DROPPED || result == MQ_SUCCESS) {
+            if (result == MQ_SUCCESS) {
+              LOG_DEBUG(
+                  "Worker {}: successfully sent shared message to client: {} (topic: {}, queue "
+                  "time: {}ms)",
+                  worker_id, from_mqtt_string(task.get_target_client_id()),
+                  from_mqtt_string(task.get_topic()), queue_ms);
+            }
+            ret = result;
+          } else {
+            LOG_ERROR(
+                "Worker {}: failed to send shared message to client: {}, error: {} (topic: {}, "
+                "queue time: {}ms)",
+                worker_id, from_mqtt_string(task.get_target_client_id()), result,
+                from_mqtt_string(task.get_topic()), queue_ms);
+            ret = result;
+          }
+        }
       }
-      const int64_t remain_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    task.shared_content->absolute_expiry - now)
-                                    .count();
-      const uint32_t seconds = static_cast<uint32_t>((remain_ms + 999) / 1000);
-      task.shared_content->properties.has_message_expiry_interval = true;
-      task.shared_content->properties.message_expiry_interval = seconds == 0 ? 1 : seconds;
+    } catch (const std::exception& e) {
+      LOG_ERROR("Worker {}: exception processing task for client {}: {}", worker_id,
+                from_mqtt_string(task.get_target_client_id()), e.what());
+      ret = MQ_ERR_INTERNAL;
     }
-    int result = handler->send_publish(task.get_topic(), task.get_payload(), task.get_qos(),
-                                       task.is_retain(), task.is_dup(), task.get_properties(), &task.authorization);
-
-    if (result == MQ_ERR_AUTH_PENDING || result == MQ_ERR_INFLIGHT_WINDOW ||
-        result == MQ_ERR_PACKET_DROPPED) {
-      return result;
-    }
-
-    if (result == MQ_SUCCESS) {
-      LOG_DEBUG(
-          "Worker {}: successfully sent shared message to client: {} (topic: {}, queue time: {}ms)",
-          worker_id, from_mqtt_string(task.get_target_client_id()),
-          from_mqtt_string(task.get_topic()), queue_time.count());
-      return MQ_SUCCESS;
-    } else {
-      LOG_ERROR(
-          "Worker {}: failed to send shared message to client: {}, error: {} (topic: {}, queue "
-          "time: {}ms)",
-          worker_id, from_mqtt_string(task.get_target_client_id()), result,
-          from_mqtt_string(task.get_topic()), queue_time.count());
-      return result;
-    }
-
-  } catch (const std::exception& e) {
-    LOG_ERROR("Worker {}: exception processing task for client {}: {}", worker_id,
-              from_mqtt_string(task.get_target_client_id()), e.what());
-    return MQ_ERR_INTERNAL;
   }
+  return ret;
 }
 
 size_t SendWorkerPool::select_worker(const MQTTString& client_id) const
