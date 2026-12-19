@@ -312,7 +312,8 @@ ThreadLocalSessionManager::ThreadLocalSessionManager(std::thread::id thread_id,
       queued_total_(0),
       session_cap_(2000),
       thread_cap_(100000),
-      backlog_messages_(0)
+      backlog_messages_(0),
+      handler_count_(0)
 {
   // 构造函数只做简单的成员变量初始化
   // 复杂的初始化逻辑移到init()方法中
@@ -382,6 +383,7 @@ ThreadLocalSessionManager::~ThreadLocalSessionManager()
   }
 
   sessions_.clear();
+  handler_count_.store(0, std::memory_order_relaxed);
 
   // 清空待发送队列。消息析构时归还配额。
   const size_t pending_left = pending_messages_.size();
@@ -423,7 +425,8 @@ int ThreadLocalSessionManager::register_handler(const MQTTString& client_id,
   // 检查是否已存在相同的client_id
   std::unordered_map<std::string, std::unique_ptr<SessionInfo>>::iterator existing =
       sessions_.find(client_id_str);
-  if (existing != sessions_.end()) {
+  const bool replacing = existing != sessions_.end();
+  if (replacing) {
     LOG_WARN("Client ID already exists in thread, replacing: {}", client_id_str);
 
     // 安全移除旧session：引用未归零时拒绝替换，避免 UAF
@@ -442,6 +445,9 @@ int ThreadLocalSessionManager::register_handler(const MQTTString& client_id,
 
   // 创建新的SessionInfo
   sessions_[client_id_str] = std::unique_ptr<SessionInfo>(new SessionInfo(handler));
+  if (!replacing) {
+    handler_count_.fetch_add(1, std::memory_order_relaxed);
+  }
 
   LOG_DEBUG("Handler registered in thread: {} (total sessions: {})", client_id_str,
             sessions_.size());
@@ -467,6 +473,9 @@ int ThreadLocalSessionManager::unregister_handler(const MQTTString& client_id)
       ret = remove_ret;
     } else {
       sessions_.erase(it);
+      if (handler_count_.load(std::memory_order_relaxed) > 0) {
+        handler_count_.fetch_sub(1, std::memory_order_relaxed);
+      }
       LOG_DEBUG("Handler unregistered from thread: {} (remaining sessions: {})", client_id_str,
                 sessions_.size());
       ret = MQ_SUCCESS;
@@ -1232,16 +1241,7 @@ int ThreadLocalSessionManager::internal_process_messages(int max_process_count)
 
 size_t ThreadLocalSessionManager::get_handler_count() const
 {
-  CoroLockGuard lock(&sessions_mutex_);
-
-  // 只计算有效的session
-  size_t count = 0;
-  for (const std::pair<const std::string, std::unique_ptr<SessionInfo>>& session : sessions_) {
-    if (session.second->is_valid.load() && is_handler_valid(session.second->handler)) {
-      count++;
-    }
-  }
-  return count;
+  return handler_count_.load(std::memory_order_relaxed);
 }
 
 size_t ThreadLocalSessionManager::get_pending_message_count() const
@@ -1284,6 +1284,9 @@ int ThreadLocalSessionManager::cleanup_invalid_handlers()
         continue;
       }
       it = sessions_.erase(it);
+      if (handler_count_.load(std::memory_order_relaxed) > 0) {
+        handler_count_.fetch_sub(1, std::memory_order_relaxed);
+      }
       cleaned_count++;
     } else {
       ++it;

@@ -196,6 +196,9 @@ class ThreadLocalSessionManager
 
   /**
    * @brief 获取管理的Handler数量
+   *
+   * 监控线程会读这个值。sessions_mutex_ 是协程锁，其他线程 unlock 时叫不醒等待中的
+   * 发送协程，所以这里只读原子计数，不进 sessions_。
    */
   size_t get_handler_count() const;
 
@@ -255,6 +258,8 @@ class ThreadLocalSessionManager
   int session_removal_timeout_ms_;
   mutable CoroMutex sessions_mutex_;
   std::unordered_map<std::string, std::unique_ptr<SessionInfo>> sessions_;
+  // 与 sessions_ 同步。属主线程在锁内更新，监控线程只读。
+  std::atomic<size_t> handler_count_;
 
   // 消息队列需要支持多线程访问（其他事件线程的协程会向此队列写入消息）。
   // deque 以便 submit 失败时 O(1) push_front，避免在 queue_mutex_ 下整队拷贝。
