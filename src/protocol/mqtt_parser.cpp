@@ -1781,85 +1781,80 @@ int MQTTParser::serialize_publish_header(const MQTTString& topic, uint8_t qos, b
                                          bool dup, uint16_t packet_id, const Properties& properties,
                                          size_t payload_size, MQTTBuffer& buffer)
 {
+  int ret = MQ_SUCCESS;
   buffer.clear();  // 重置buffer以便复用
   const bool is_legacy = is_legacy_protocol_hint();
 
   MQTTBuffer temp_properties_buffer(allocator_);
-  int ret = MQ_SUCCESS;
   const bool empty_properties = !is_legacy && publish_properties_empty(properties);
   size_t properties_size = 0;
   if (!is_legacy && !empty_properties) {
     // First, serialize properties to calculate their actual size
     ret = serialize_properties(properties, temp_properties_buffer);
-    if (ret != 0)
-      return ret;
-    properties_size = temp_properties_buffer.size();
+    if (MQ_SUCC(ret)) {
+      properties_size = temp_properties_buffer.size();
+    }
   } else if (empty_properties) {
     properties_size = 1;
   }
 
-  // Calculate total length (properties buffer already includes length encoding)
   size_t total_length = 0;
-  total_length += 2 + topic.length();  // Topic name
-  if (qos > 0) {
-    total_length += 2;  // Packet ID
+  if (MQ_SUCC(ret)) {
+    // Calculate total length (properties buffer already includes length encoding)
+    total_length += 2 + topic.length();  // Topic name
+    if (qos > 0) {
+      total_length += 2;  // Packet ID
+    }
+
+    if (!is_legacy) {
+      // Properties: complete properties buffer (already includes length encoding)
+      total_length += properties_size;
+    }
+
+    total_length += payload_size;
+    if (total_length > 268435455) {
+      ret = MQ_ERR_PACKET_TOO_LARGE;
+    }
   }
 
-  if (!is_legacy) {
-    // Properties: complete properties buffer (already includes length encoding)
-    total_length += properties_size;
+  if (MQ_SUCC(ret)) {
+    ret = buffer.reserve(1 + 4 + total_length - payload_size);
   }
 
-  total_length += payload_size;
-  if (total_length > 268435455) {
-    return MQ_ERR_PACKET_TOO_LARGE;
+  if (MQ_SUCC(ret)) {
+    // Packet type and flags
+    uint8_t type_flags = static_cast<uint8_t>(PacketType::PUBLISH);
+    type_flags |= dup ? 0x08 : 0x00;
+    type_flags |= (qos & 0x03) << 1;
+    type_flags |= retain ? 0x01 : 0x00;
+    ret = buffer.push_back(type_flags);
   }
 
-  ret = buffer.reserve(1 + 4 + total_length - payload_size);
-  if (ret != 0)
-    return ret;
+  if (MQ_SUCC(ret)) {
+    ret = serialize_remaining_length(static_cast<uint32_t>(total_length), buffer);
+  }
 
-  // Packet type and flags
-  uint8_t type_flags = static_cast<uint8_t>(PacketType::PUBLISH);
-  type_flags |= dup ? 0x08 : 0x00;
-  type_flags |= (qos & 0x03) << 1;
-  type_flags |= retain ? 0x01 : 0x00;
-  ret = buffer.push_back(type_flags);
-  if (ret != 0)
-    return ret;
+  if (MQ_SUCC(ret)) {
+    ret = serialize_mqtt_string(topic, buffer);
+  }
 
-  // Remaining length
-  ret = serialize_remaining_length(static_cast<uint32_t>(total_length), buffer);
-  if (ret != 0)
-    return ret;
-
-  // Topic name
-  ret = serialize_mqtt_string(topic, buffer);
-  if (ret != 0)
-    return ret;
-
-  // Packet ID
-  if (qos > 0) {
+  if (MQ_SUCC(ret) && qos > 0) {
     ret = buffer.push_back((packet_id >> 8) & 0xFF);
-    if (ret != 0)
-      return ret;
-    ret = buffer.push_back(packet_id & 0xFF);
-    if (ret != 0)
-      return ret;
+    if (MQ_SUCC(ret)) {
+      ret = buffer.push_back(packet_id & 0xFF);
+    }
   }
 
-  if (!is_legacy) {
+  if (MQ_SUCC(ret) && !is_legacy) {
     if (empty_properties) {
       ret = buffer.push_back(0);
     } else {
       // Properties - directly append the complete properties buffer (includes length encoding)
       ret = buffer.append(temp_properties_buffer.data(), temp_properties_buffer.size());
     }
-    if (ret != 0)
-      return ret;
   }
 
-  return MQ_SUCCESS;
+  return ret;
 }
 
 int MQTTParser::serialize_connack(const ConnAckPacket* packet, MQTTBuffer& buffer)

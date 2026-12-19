@@ -154,8 +154,44 @@ void MQTTProtocolHandler::note_queue_stall(void* arg)
     const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
                                .count();
+    int64_t started = budget->stall_started_ms.load(std::memory_order_acquire);
+    if (started == 0) {
+      budget->stall_started_ms.compare_exchange_strong(started, now_ms, std::memory_order_release,
+                                                       std::memory_order_relaxed);
+    }
     budget->send_blocked.store(1, std::memory_order_release);
     budget->last_stall_ms.store(now_ms, std::memory_order_release);
+  }
+}
+
+void MQTTProtocolHandler::finish_queue_send(int result, bool blocked)
+{
+  if (!queue_budget_) {
+    return;
+  }
+  queue_budget_->send_blocked.store(0, std::memory_order_release);
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+  const int64_t started = queue_budget_->stall_started_ms.load(std::memory_order_acquire);
+  const bool sustained = started != 0 && (now_ms - started) >= kTransientStallGraceMs;
+  queue_budget_->stall_started_ms.store(0, std::memory_order_release);
+  if (result == 0) {
+    // 字节已经进内核缓冲。等待过程中打上的 stall 到此为止，健康订阅者恢复背压。
+    int64_t last = queue_budget_->last_stall_ms.load(std::memory_order_acquire);
+    if (last != 0) {
+      queue_budget_->last_stall_ms.compare_exchange_strong(
+          last, static_cast<int64_t>(0), std::memory_order_release, std::memory_order_relaxed);
+    }
+  } else if (blocked && sustained) {
+    queue_budget_->last_stall_ms.store(now_ms, std::memory_order_release);
+  } else if (blocked) {
+    // 瞬时 EAGAIN 已经返回。不要留下 100ms 窗口，否则快订阅者会被当成慢消费者。
+    int64_t last = queue_budget_->last_stall_ms.load(std::memory_order_acquire);
+    if (last != 0) {
+      queue_budget_->last_stall_ms.compare_exchange_strong(
+          last, static_cast<int64_t>(0), std::memory_order_release, std::memory_order_relaxed);
+    }
   }
 }
 
@@ -163,6 +199,7 @@ MQTTProtocolHandler::~MQTTProtocolHandler()
 {
   if (queue_budget_) {
     queue_budget_->send_blocked.store(0, std::memory_order_release);
+    queue_budget_->stall_started_ms.store(0, std::memory_order_release);
   }
   if (socket_) {
     socket_->set_send_block_hook(NULL, NULL);
@@ -2087,24 +2124,7 @@ int MQTTProtocolHandler::send_parts_with_lock(const uint8_t* head, size_t head_s
       const int result =
           socket_->send_parts(head, static_cast<int>(head_size), body, static_cast<int>(body_size));
       const bool blocked = socket_->take_send_blocked();
-      if (queue_budget_) {
-        // send 已经返回。等待中的标志先放下，成功与否再决定时间戳。
-        queue_budget_->send_blocked.store(0, std::memory_order_release);
-        if (result == 0) {
-          // 字节已经进内核缓冲。等待过程中打上的 stall 到此为止，健康订阅者恢复背压。
-          int64_t last = queue_budget_->last_stall_ms.load(std::memory_order_acquire);
-          if (last != 0) {
-            queue_budget_->last_stall_ms.compare_exchange_strong(last, static_cast<int64_t>(0),
-                                                                 std::memory_order_release,
-                                                                 std::memory_order_relaxed);
-          }
-        } else if (blocked) {
-          const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                     std::chrono::steady_clock::now().time_since_epoch())
-                                     .count();
-          queue_budget_->last_stall_ms.store(now_ms, std::memory_order_release);
-        }
-      }
+      finish_queue_send(result, blocked);
 
       write_lock_acquired_.store(false);
       write_lock_condition_.broadcast();
@@ -2883,22 +2903,7 @@ int MQTTProtocolHandler::try_send_publish_qos0(const MQTTString& topic,
             socket_->try_send_parts(qos0_header_->data(), static_cast<int>(qos0_header_->size()),
                                     payload.data(), static_cast<int>(payload.size()));
         const bool blocked = socket_->take_send_blocked();
-        if (queue_budget_) {
-          queue_budget_->send_blocked.store(0, std::memory_order_release);
-          if (result == 0) {
-            int64_t last = queue_budget_->last_stall_ms.load(std::memory_order_acquire);
-            if (last != 0) {
-              queue_budget_->last_stall_ms.compare_exchange_strong(last, static_cast<int64_t>(0),
-                                                                   std::memory_order_release,
-                                                                   std::memory_order_relaxed);
-            }
-          } else if (blocked) {
-            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::steady_clock::now().time_since_epoch())
-                                       .count();
-            queue_budget_->last_stall_ms.store(now_ms, std::memory_order_release);
-          }
-        }
+        finish_queue_send(result, blocked);
         if (result == 0) {
           if (session_manager_) {
             session_manager_->note_bytes_sent(wire_size);

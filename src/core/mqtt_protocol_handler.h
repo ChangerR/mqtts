@@ -291,6 +291,7 @@ class MQTTProtocolHandler
   GlobalSessionManager* session_manager_;
   std::shared_ptr<SessionQueueBudget> queue_budget_;
   static void note_queue_stall(void* budget);
+  void finish_queue_send(int result, bool blocked);
 
   // Authentication manager
   auth::AuthManager* auth_manager_;

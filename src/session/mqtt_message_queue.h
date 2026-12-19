@@ -14,6 +14,9 @@ namespace mqtt {
 
 class ThreadLocalSessionManager;
 
+// 写阻塞持续不到这个时间，只当作瞬时 EAGAIN。健康订阅者继续走背压，不关配额等待。
+const int kTransientStallGraceMs = 20;
+
 // 一个会话已入队未完成的消息数，以及最近一次被判定为慢消费者的时刻。
 // queued 与 last_stall_ms 可被发布线程和会话所属线程同时访问，只用 relaxed/acquire/release。
 struct SessionQueueBudget
@@ -22,7 +25,9 @@ struct SessionQueueBudget
   std::atomic<int64_t> last_stall_ms;
   // 一次 send 已经进了 EAGAIN 等待、还没返回。发布线程读它，避免 100ms 窗口在同一次等待里过期。
   std::atomic<int> send_blocked;
-  SessionQueueBudget() : queued(0), last_stall_ms(0), send_blocked(0) {}
+  // 这次写阻塞开始的时刻。0 表示当前没有未结束的阻塞。
+  std::atomic<int64_t> stall_started_ms;
+  SessionQueueBudget() : queued(0), last_stall_ms(0), send_blocked(0), stall_started_ms(0) {}
 };
 
 /**

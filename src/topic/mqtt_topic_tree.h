@@ -209,6 +209,12 @@ class ConcurrentTopicTree
   int unsubscribe_all(const MQTTString& client_id);
   int find_subscribers(const MQTTString& topic, TopicMatchResult& result) const;
   uint64_t match_generation() const { return match_generation_.load(std::memory_order_acquire); }
+  uint64_t instance_id() const { return instance_id_; }
+  // 写进行中 generation 为奇数。读者只在偶数且前后不变时采用结果。
+  bool match_snapshot_stable(uint64_t generation) const
+  {
+    return (generation & 1ULL) == 0 && match_generation() == generation;
+  }
   int get_total_subscribers(size_t& total_count) const;
   int get_total_nodes(size_t& total_count) const;
   int cleanup_empty_nodes(size_t& cleaned_count);
@@ -224,7 +230,10 @@ class ConcurrentTopicTree
   mutable std::atomic<size_t> total_subscribers_;
   mutable std::atomic<size_t> total_nodes_;
   std::atomic<uint64_t> match_generation_;
+  uint64_t instance_id_;
   mutable std::mutex node_creation_mutex_;
+  // 订阅变更串行推进 generation，避免两个写者把奇数加成偶数。
+  mutable std::mutex match_write_mutex_;
   MQTTString single_level_wildcard_;
   MQTTString multi_level_wildcard_;
   MQTTString empty_path_;
@@ -237,6 +246,8 @@ class ConcurrentTopicTree
                                  TopicMatchResult& result) const;
   int add_subscriber_to_node(const TopicTreeNodePtr& node, const SubscriberInfo& subscriber);
   int remove_subscriber_from_node(const TopicTreeNodePtr& node, const MQTTString& client_id);
+  void begin_match_write();
+  void end_match_write();
   int collect_client_subscriptions(const TopicTreeNodePtr& node, const MQTTString& current_path,
                                    const MQTTString& client_id, TopicTreeLevelVector& result) const;
   int cleanup_empty_nodes_recursive(const TopicTreeNodePtr& node, const MQTTString& path,

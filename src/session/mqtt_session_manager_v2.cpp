@@ -277,8 +277,13 @@ bool budget_is_stalled(const SessionQueueBudget& budget, int64_t now_ms, uint32_
   // 规划 14.4：慢消费者只看最近 100ms 内的写阻塞，外加这次 send 还没返回的等待。
   // 不能把「积压仍高于低水位」算进去。那样发布端不再等，队列降不到低水位，一次 EAGAIN
   // 就会把背压关掉。
-  bool stalled = budget.send_blocked.load(std::memory_order_acquire) != 0;
-  if (!stalled) {
+  // 头几毫秒的 EAGAIN 仍按健康订阅者处理。调度抖动会让快订阅者短暂写不动，立刻关背压
+  // 会把 2000 配额灌满并丢消息。真正的慢消费者会一直堵着，超过宽限期后不再反压发布者。
+  bool stalled = false;
+  if (budget.send_blocked.load(std::memory_order_acquire) != 0) {
+    const int64_t started = budget.stall_started_ms.load(std::memory_order_acquire);
+    stalled = started != 0 && (now_ms - started) >= kTransientStallGraceMs;
+  } else {
     const int64_t last = budget.last_stall_ms.load(std::memory_order_acquire);
     stalled = last != 0 && (now_ms - last) < kStallWindowMs;
   }
@@ -543,6 +548,9 @@ void ThreadLocalSessionManager::release_queued(std::shared_ptr<SessionQueueBudge
         if (last != 0) {
           budget->last_stall_ms.compare_exchange_strong(
               last, static_cast<int64_t>(0), std::memory_order_release, std::memory_order_relaxed);
+        }
+        if (budget->send_blocked.load(std::memory_order_acquire) == 0) {
+          budget->stall_started_ms.store(0, std::memory_order_release);
         }
       }
     }
@@ -3293,37 +3301,94 @@ int GlobalSessionManager::find_topic_subscribers(const MQTTString& topic,
     LOG_ERROR("Topic tree not initialized");
     ret = MQ_ERR_INTERNAL;
   } else {
+    struct CachedSubscriber
+    {
+      std::string client_id;
+      uint8_t qos;
+      bool no_local;
+      bool retain_as_published;
+      uint8_t retain_handling;
+      CachedSubscriber() : qos(0), no_local(false), retain_as_published(false), retain_handling(0)
+      {
+      }
+    };
     struct TopicSubscriberCache
     {
       bool valid;
+      const ConcurrentTopicTree* tree;
+      uint64_t instance_id;
       uint64_t generation;
       std::string topic;
-      std::vector<SubscriberInfo> subscribers;
-      TopicSubscriberCache() : valid(false), generation(0) {}
+      std::vector<CachedSubscriber> subscribers;
+      TopicSubscriberCache() : valid(false), tree(NULL), instance_id(0), generation(0) {}
     };
     static thread_local TopicSubscriberCache cache;
     const std::string topic_key = from_mqtt_string(topic);
-    const uint64_t generation = topic_tree_->match_generation();
-    if (cache.valid && cache.generation == generation && cache.topic == topic_key) {
-      subscribers = cache.subscribers;
-    } else {
+    const ConcurrentTopicTree* tree = topic_tree_.get();
+    const uint64_t instance_id = tree->instance_id();
+    int attempt = 0;
+    bool filled = false;
+    while (!filled && attempt < 8) {
+      const uint64_t generation = tree->match_generation();
+      if (cache.valid && cache.tree == tree && cache.instance_id == instance_id &&
+          cache.generation == generation && cache.topic == topic_key &&
+          tree->match_snapshot_stable(generation)) {
+        subscribers.reserve(cache.subscribers.size());
+        for (size_t i = 0; i < cache.subscribers.size(); ++i) {
+          const CachedSubscriber& cached = cache.subscribers[i];
+          SubscriptionOptions options;
+          options.qos = cached.qos;
+          options.no_local = cached.no_local;
+          options.retain_as_published = cached.retain_as_published;
+          options.retain_handling = cached.retain_handling;
+          subscribers.push_back(SubscriberInfo(to_mqtt_string(cached.client_id, global_allocator_),
+                                               options, global_allocator_));
+        }
+        filled = true;
+      } else {
+        TopicMatchResult result(global_allocator_);
+        ret = tree->find_subscribers(topic, result);
+        if (MQ_FAIL(ret)) {
+          LOG_ERROR("Failed to find topic subscribers: {}", ret);
+          cache.valid = false;
+          filled = true;
+        } else if (!tree->match_snapshot_stable(generation)) {
+          cache.valid = false;
+          ++attempt;
+        } else {
+          subscribers.clear();
+          subscribers.reserve(result.subscribers.size());
+          cache.subscribers.clear();
+          cache.subscribers.reserve(result.subscribers.size());
+          for (const auto& subscriber : result.subscribers) {
+            subscribers.push_back(subscriber);
+            CachedSubscriber cached;
+            cached.client_id = from_mqtt_string(subscriber.client_id);
+            cached.qos = subscriber.qos;
+            cached.no_local = subscriber.no_local;
+            cached.retain_as_published = subscriber.retain_as_published;
+            cached.retain_handling = subscriber.retain_handling;
+            cache.subscribers.push_back(cached);
+          }
+          cache.valid = true;
+          cache.tree = tree;
+          cache.instance_id = instance_id;
+          cache.generation = generation;
+          cache.topic = topic_key;
+          filled = true;
+        }
+      }
+    }
+    if (!filled) {
+      cache.valid = false;
       TopicMatchResult result(global_allocator_);
-      ret = topic_tree_->find_subscribers(topic, result);
+      ret = tree->find_subscribers(topic, result);
       if (MQ_FAIL(ret)) {
         LOG_ERROR("Failed to find topic subscribers: {}", ret);
       } else {
         subscribers.reserve(result.subscribers.size());
         for (const auto& subscriber : result.subscribers) {
           subscribers.push_back(subscriber);
-        }
-        const uint64_t after = topic_tree_->match_generation();
-        if (after == generation) {
-          cache.valid = true;
-          cache.generation = generation;
-          cache.topic = topic_key;
-          cache.subscribers = subscribers;
-        } else {
-          cache.valid = false;
         }
       }
     }

@@ -1115,6 +1115,21 @@ TEST_F(TopicTreeTest, FindSubscribersSortedByClientIdBytes)
   }
 }
 
+TEST_F(TopicTreeTest, MatchGenerationStaysEvenAfterWrites)
+{
+  EXPECT_EQ(tree->match_generation() & 1ULL, 0ULL);
+  MQTTString client_id = create_mqtt_string("gen-client");
+  MQTTString topic = create_mqtt_string("gen/topic");
+  EXPECT_EQ(tree->subscribe(topic, client_id, 0), MQ_SUCCESS);
+  const uint64_t after_sub = tree->match_generation();
+  EXPECT_EQ(after_sub & 1ULL, 0ULL);
+  EXPECT_TRUE(tree->match_snapshot_stable(after_sub));
+  EXPECT_EQ(tree->unsubscribe(topic, client_id), MQ_SUCCESS);
+  const uint64_t after_unsub = tree->match_generation();
+  EXPECT_EQ(after_unsub & 1ULL, 0ULL);
+  EXPECT_NE(after_unsub, after_sub);
+}
+
 TEST_F(TopicTreeTest, UnsubscribeNonexistentSubscription)
 {
   MQTTString client_id = create_mqtt_string("client1");
