@@ -19,7 +19,9 @@ class MQTTSocket
         send_block_hook_(NULL),
         send_block_arg_(NULL),
         buffered_unread_(0),
-        peer_port_(0)
+        peer_port_(0),
+        sndbuf_(0),
+        estimated_outq_(-1)
   {
   }
   // 析构必须释放 fd。优雅关闭若还没排空，这里清掉标志后按普通关闭处理，避免泄漏。
@@ -48,6 +50,9 @@ class MQTTSocket
   // 对端一次 recv 就只看到没有载荷的 PUBLISH。
   int send_parts(const uint8_t* head, int head_len, const uint8_t* body, int body_len,
                  int timeout_ms = 5000);
+  // 发送队列已过半，或一个字节都还没写出就遇到 EAGAIN 时返回 MQ_ERR_SOCKET_TIMEOUT，
+  // 不关连接，并记下写阻塞。已经写出一部分则必须写完，否则对端会看到半截报文。
+  int try_send_parts(const uint8_t* head, int head_len, const uint8_t* body, int body_len);
   // 仅属主线程。send/send_parts 遇到 EAGAIN 时置位，读取后清除。
   bool take_send_blocked()
   {
@@ -107,6 +112,10 @@ class MQTTSocket
   size_t buffered_unread_;
   std::string peer_addr_;
   int peer_port_;
+  // 仅属主线程。getsockopt(SO_SNDBUF) 的缓存，改缓冲后清零。
+  int sndbuf_;
+  // 仅属主线程。按上次 TIOCOUTQ 加上随后写出的字节估计发送队列；-1 表示还没测过。
+  int estimated_outq_;
 
   int check_socket_error();
   bool update_peer_info();

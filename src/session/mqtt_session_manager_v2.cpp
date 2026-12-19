@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <sstream>
 #include <unordered_map>
 #include <utility>
@@ -23,14 +24,38 @@ thread_local const char* queue_full_detail = "";
 thread_local std::chrono::steady_clock::time_point queue_full_last_report{};
 thread_local std::chrono::steady_clock::time_point queue_full_last_drop{};
 
-// 连续派发时让出一次。用本线程自己的 eventfd，不占用跨线程唤醒那只 armed_ 计数，
-// 写完再等，下一轮 epoll 马上返回，不是 1ms 硬睡。
+// 本线程自己的 eventfd。线程退出时关掉，不占用跨线程唤醒那只 armed_ 计数。
+class ThreadEventFd
+{
+ public:
+  ThreadEventFd() : fd_(-1) {}
+  ~ThreadEventFd()
+  {
+    if (fd_ >= 0) {
+      ::close(fd_);
+      fd_ = -1;
+    }
+  }
+  int get()
+  {
+    if (fd_ < 0) {
+      fd_ = static_cast<int>(::syscall(SYS_eventfd2, 0, EFD_NONBLOCK | EFD_CLOEXEC));
+    }
+    return fd_;
+  }
+
+  ThreadEventFd(const ThreadEventFd&) = delete;
+  ThreadEventFd& operator=(const ThreadEventFd&) = delete;
+
+ private:
+  int fd_;
+};
+
+// 连续派发时让出一次。写完再等本线程 eventfd，下一轮 epoll 马上返回，不是 1ms 硬睡。
 void yield_to_event_loop(int timeout_ms)
 {
-  static thread_local int fd = -1;
-  if (fd < 0) {
-    fd = static_cast<int>(::syscall(SYS_eventfd2, 0, EFD_NONBLOCK | EFD_CLOEXEC));
-  }
+  static thread_local ThreadEventFd event_fd;
+  const int fd = event_fd.get();
   if (fd >= 0) {
     const uint64_t one = 1;
     (void)::syscall(SYS_write, fd, &one, sizeof(one));
@@ -173,8 +198,8 @@ thread_local std::chrono::steady_clock::time_point handler_nf_last{};
 void emit_handler_not_found_log()
 {
   if (handler_nf_worker >= 0) {
-    LOG_WARN("Worker {}: handler not found for client: {} ({} since last report)", handler_nf_worker,
-             from_mqtt_string(handler_nf_client), handler_nf_count);
+    LOG_WARN("Worker {}: handler not found for client: {} ({} since last report)",
+             handler_nf_worker, from_mqtt_string(handler_nf_client), handler_nf_count);
   } else {
     LOG_WARN("Handler not found or invalid for client: {} ({} since last report)",
              from_mqtt_string(handler_nf_client), handler_nf_count);
@@ -229,6 +254,7 @@ bool persisted_target_contains(const std::vector<std::string>& persisted_targets
 
 const int kDispatcherIdleWaitMs = 100;
 const int kDispatchBatch = 1024;
+const int kDispatchYieldRounds = 4;
 const int kStallWindowMs = 100;
 const uint32_t kDispatchBurstPerClient = 32;
 const uint32_t kMaxInWorkerPerClient = 256;
@@ -298,7 +324,8 @@ int ThreadLocalSessionManager::init()
   if (initialized_) {
     ret = MQ_SUCCESS;
   } else if (!allocator_) {
-    std::string child_name = "session_manager_" + std::to_string(std::hash<std::thread::id>{}(thread_id_));
+    std::string child_name =
+        "session_manager_" + std::to_string(std::hash<std::thread::id>{}(thread_id_));
     allocator_ = MQTTMemoryManager::get_instance().get_root_allocator()->create_child(
         child_name, MQTTMemoryTag::MEM_TAG_SESSION_MANAGER, 0);
     if (!allocator_) {
@@ -383,7 +410,7 @@ int ThreadLocalSessionManager::register_handler(const MQTTString& client_id,
     LOG_ERROR("ThreadLocalSessionManager not initialized");
     return MQ_ERR_SESSION_MANAGER_NOT_READY;
   }
-  
+
   if (!handler) {
     LOG_ERROR("Cannot register handler: handler is null");
     return MQ_ERR_PARAM_V2;
@@ -473,7 +500,7 @@ SafeHandlerRef ThreadLocalSessionManager::get_safe_handler(const MQTTString& cli
     LOG_ERROR("ThreadLocalSessionManager not initialized");
     return SafeHandlerRef();  // 返回空引用
   }
-  
+
   CoroLockGuard lock(&sessions_mutex_);
 
   std::string client_id_str = from_mqtt_string(client_id);
@@ -937,6 +964,7 @@ void ThreadLocalSessionManager::dispatch_bridge_main()
 
 void ThreadLocalSessionManager::dispatcher_main()
 {
+  int busy_rounds = 0;
   while (!dispatcher_stop_.load(std::memory_order_acquire)) {
     if (!has_inbox_work() && backlog_messages_ == 0) {
       (void)dispatch_cond_.wait(kDispatcherIdleWaitMs);
@@ -949,16 +977,28 @@ void ThreadLocalSessionManager::dispatcher_main()
     const bool inbox = has_inbox_work();
     const bool ready = !ready_clients_.empty();
     if (inbox || ready) {
-      // 还有跨线程新消息，或还能继续派。让出一次给同线程读协程，不要 1ms 硬睡。
-      // 不置 dispatch_blocked_，worker 不会把分发器加回当前 active 列表。
+      // 还有跨线程新消息，或还能继续派。连续几轮后再让出，给同线程读协程机会。
+      // 每轮都走 eventfd 会拖慢扇出。不置 dispatch_blocked_，worker 不会把分发器加回当前 active
+      // 列表。
       dispatch_blocked_ = false;
-      yield_to_event_loop(kDispatcherIdleWaitMs);
+      ++busy_rounds;
+      // 单线程时读协程和分发器共用事件循环，每轮让出。多线程扇出连续几轮再让出。
+      const int yield_rounds =
+          GlobalSessionManagerInstance::instance().registered_thread_count() <= 1
+              ? 1
+              : kDispatchYieldRounds;
+      if (busy_rounds >= yield_rounds) {
+        busy_rounds = 0;
+        yield_to_event_loop(kDispatcherIdleWaitMs);
+      }
     } else if (backlog_messages_ != 0) {
       // 在途已到每个客户端的上限，且没有新的入站。等 worker 完成后再派。
+      busy_rounds = 0;
       dispatch_blocked_ = true;
       (void)dispatch_cond_.wait(kDispatcherIdleWaitMs);
       dispatch_blocked_ = false;
     } else {
+      busy_rounds = 0;
       dispatch_blocked_ = false;
     }
   }
@@ -1304,8 +1344,12 @@ bool ThreadLocalSessionManager::is_handler_valid(MQTTProtocolHandler* handler) c
 thread_local GlobalSessionManager* GlobalSessionManager::cached_manager_owner_ = nullptr;
 thread_local ThreadLocalSessionManager* GlobalSessionManager::cached_thread_manager_ = nullptr;
 
-GlobalSessionManager::GlobalSessionManager() : state_(ManagerState::INITIALIZING), event_forwarding_service_(nullptr), server_id_(MQTTStrAllocator(nullptr))
+GlobalSessionManager::GlobalSessionManager()
+    : state_(ManagerState::INITIALIZING),
+      event_forwarding_service_(nullptr),
+      server_id_(MQTTStrAllocator(nullptr))
 {
+  registered_thread_count_.store(0, std::memory_order_relaxed);
   // 初始化全局分配器
   MQTTAllocator* root_allocator = MQTTMemoryManager::get_instance().get_root_allocator();
   global_allocator_ = root_allocator->get_child("global_session_manager");
@@ -1316,7 +1360,8 @@ GlobalSessionManager::GlobalSessionManager() : state_(ManagerState::INITIALIZING
   if (!global_allocator_) {
     // Fallback: avoid null dereference in tests that create/destroy managers repeatedly.
     global_allocator_ = root_allocator;
-    LOG_WARN("Failed to create/find global_session_manager allocator, falling back to root allocator");
+    LOG_WARN(
+        "Failed to create/find global_session_manager allocator, falling back to root allocator");
   }
 
   // TODO: 简化容器初始化，去除复杂的STL分配器
@@ -1341,7 +1386,8 @@ GlobalSessionManager::GlobalSessionManager() : state_(ManagerState::INITIALIZING
 
   MQTTAllocator* retain_allocator = global_allocator_->get_child("retain_store");
   if (!retain_allocator) {
-    retain_allocator = global_allocator_->create_child("retain_store", MQTTMemoryTag::MEM_TAG_RETAIN, 0);
+    retain_allocator =
+        global_allocator_->create_child("retain_store", MQTTMemoryTag::MEM_TAG_RETAIN, 0);
   }
   if (!retain_allocator) {
     retain_allocator = global_allocator_;
@@ -1357,7 +1403,8 @@ GlobalSessionManager::GlobalSessionManager() : state_(ManagerState::INITIALIZING
 
   LOG_INFO(
       "GlobalSessionManager initialized with high-performance lock-free architecture and topic "
-      "tree using allocator: {}", global_allocator_->get_id());
+      "tree using allocator: {}",
+      global_allocator_->get_id());
 }
 
 GlobalSessionManager::~GlobalSessionManager()
@@ -1448,6 +1495,7 @@ ThreadLocalSessionManager* GlobalSessionManager::register_thread_manager(std::th
         manager_ptr->set_queue_limits(session_cap_, thread_cap_);
         thread_managers_[thread_id] = std::move(manager);
         thread_manager_array_.push_back(manager_ptr);
+        registered_thread_count_.store(thread_manager_array_.size(), std::memory_order_release);
         claim_retained_seed(manager_ptr->protocol_counters());
         // 设置线程本地缓存
         cached_manager_owner_ = this;
@@ -1667,7 +1715,8 @@ void GlobalSessionManager::claim_retained_seed(ProtocolCounters& counters)
   const int64_t bytes = retained_seed_bytes_.exchange(0, std::memory_order_relaxed);
   const uint64_t rejected = retained_seed_not_stored_.exchange(0, std::memory_order_relaxed);
   if (messages != 0) {
-    counters.retained_messages.fetch_add(static_cast<uint64_t>(messages), std::memory_order_relaxed);
+    counters.retained_messages.fetch_add(static_cast<uint64_t>(messages),
+                                         std::memory_order_relaxed);
   }
   if (bytes != 0) {
     counters.retained_bytes.fetch_add(static_cast<uint64_t>(bytes), std::memory_order_relaxed);
@@ -1732,7 +1781,8 @@ RetainReplayGuard::RetainReplayGuard(std::atomic<uint32_t>* flag) : flag_(nullpt
 {
   for (;;) {
     uint32_t expected = 0;
-    if (flag->compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+    if (flag->compare_exchange_strong(expected, 1, std::memory_order_acquire,
+                                      std::memory_order_relaxed)) {
       flag_ = flag;
       return;
     }
@@ -1746,8 +1796,8 @@ RetainReplayGuard GlobalSessionManager::lock_retain_replay()
 }
 
 void GlobalSessionManager::rollback_retained(const std::string& topic, bool had_previous,
-                                            const RetainedCopy& previous,
-                                            const SharedMessageContent* installed)
+                                             const RetainedCopy& previous,
+                                             const SharedMessageContent* installed)
 {
   if (!retain_store_)
     return;
@@ -1841,10 +1891,10 @@ void GlobalSessionManager::restore_retained_messages()
 }
 
 int GlobalSessionManager::enqueue_retained_snapshot(const MQTTString& client_id,
-                                                          uint64_t durable_epoch,
-                                                          const SubscriptionOptions& options,
-                                                          bool subscription_existed,
-                                                          RetainMatchResult matched)
+                                                    uint64_t durable_epoch,
+                                                    const SubscriptionOptions& options,
+                                                    bool subscription_existed,
+                                                    RetainMatchResult matched)
 {
   if (!retain_handling_delivers(options.retain_handling, subscription_existed))
     return 0;
@@ -1923,7 +1973,8 @@ int GlobalSessionManager::enqueue_retained_snapshot(const MQTTString& client_id,
           if (queued.deferred)
             queued = durable_store_->enqueue_directed(
                 subscriber_id, durable_epoch,
-                std::string(reinterpret_cast<const char*>(wire.data()), wire.size()), expires, true);
+                std::string(reinterpret_cast<const char*>(wire.data()), wire.size()), expires,
+                true);
         }
         if (!queued.ok) {
           LOG_WARN("Directed retained delivery failed for {}: {}", subscriber_id, queued.error);
@@ -1948,14 +1999,16 @@ int GlobalSessionManager::enqueue_retained_snapshot(const MQTTString& client_id,
   for (size_t i = 0; i < commits.size(); ++i) {
     DurableStore::await(commits[i]);
     if (!commits[i].ok)
-      LOG_WARN("Directed retained delivery was not durable for {}: {}", subscriber_id, commits[i].error);
+      LOG_WARN("Directed retained delivery was not durable for {}: {}", subscriber_id,
+               commits[i].error);
   }
   return delivered;
 }
 
-int GlobalSessionManager::deliver_retained(const MQTTString& client_id, const MQTTString& topic_filter,
-                                           const SubscriptionOptions& options, bool subscription_existed,
-                                           uint64_t durable_epoch)
+int GlobalSessionManager::deliver_retained(const MQTTString& client_id,
+                                           const MQTTString& topic_filter,
+                                           const SubscriptionOptions& options,
+                                           bool subscription_existed, uint64_t durable_epoch)
 {
   int ret = 0;
   if (!retain_available_ || !retain_store_ ||
@@ -2480,8 +2533,8 @@ int GlobalSessionManager::publish_retained_and_durable(
         }
       }
       RetainReplayGuard guard = lock_retain_replay();
-      const bool want_publish_now = may_publish && !memory_done && !publish_done &&
-                                    durable_store_->has_subscriptions();
+      const bool want_publish_now =
+          may_publish && !memory_done && !publish_done && durable_store_->has_subscriptions();
       if (want_publish_now) {
         if (!wire_ready) {
           guard.unlock();
@@ -2554,8 +2607,9 @@ int GlobalSessionManager::publish_retained_and_durable(
                 from_mqtt_string(packet.properties.user_properties[i].second));
           }
           const std::string payload(packet.payload.begin(), packet.payload.end());
-          put_result = durable_store_->put_retained(topic_str, packet.qos, payload, sender_id,
-                                                    retain_expires, false, retained_properties, true);
+          put_result =
+              durable_store_->put_retained(topic_str, packet.qos, payload, sender_id,
+                                           retain_expires, false, retained_properties, true);
         }
         if (put_result.deferred) {
           guard.unlock();
@@ -2649,7 +2703,7 @@ int GlobalSessionManager::plan_live_targets(const MQTTString& topic, const std::
                                             std::vector<PlannedDelivery>& planned, int& lookup)
 {
   int ret = MQ_SUCCESS;
-  std::vector<SubscriberInfo> subscribers;
+  thread_local std::vector<SubscriberInfo> subscribers;
   lookup = find_topic_subscribers(topic, subscribers);
   if (lookup == MQ_SUCCESS) {
     planned = plan_subscription_deliveries(subscribers, sender_id, message_qos, message_retain,
@@ -2680,82 +2734,115 @@ int GlobalSessionManager::fanout_live_targets(const MQTTString& topic, const Pub
   int ret = MQ_SUCCESS;
   forwarded_count = int(persisted_count);
   try {
+    bool delivered_direct = false;
+    // 单目标 QoS0 且队列空时直接写套接字，避免每条发布都复制一份共享内容。
+    if (packet.qos == 0 && persisted_count == 0 && planned.size() == 1 && planned[0].qos == 0) {
+      ClientRoute route;
+      (void)find_client_route(planned[0].client_id, route);
+      if (route.manager != NULL && route.manager->get_thread_id() == std::this_thread::get_id()) {
+        const int64_t now_ms = steady_ms_now();
+        const bool idle =
+            !route.budget || route.budget->queued.load(std::memory_order_relaxed) == 0;
+        const bool stalled = route.budget && budget_is_stalled(*route.budget, now_ms, session_low_);
+        if (idle && !stalled) {
+          SafeHandlerRef handler = route.manager->get_safe_handler(planned[0].client_id);
+          if (handler.is_valid() && handler.get()->supports_direct_qos0()) {
+            const int sent = handler.get()->try_send_publish_qos0(
+                packet.topic_name, packet.payload, planned[0].retain, packet.properties);
+            if (sent == MQ_SUCCESS || sent == MQ_ERR_PACKET_DROPPED) {
+              ++fanout.matched;
+              ++forwarded_count;
+              ++fanout.accepted;
+              delivered_direct = true;
+            } else if (sent != MQ_ERR_SOCKET_TIMEOUT && sent != MQ_ERR_AUTH_PENDING) {
+              ++fanout.matched;
+              ++fanout.unavailable;
+              delivered_direct = true;
+            }
+          }
+        }
+      }
+    }
     // Previously every recipient copied the payload using the publisher's
     // 1-MiB allocator. A single 4-KiB publish to 500 recipients could exhaust
     // it and throw out of the MQTT coroutine. One owned snapshot per publish
     // also survives the publishing connection being closed while delivery waits.
-    SharedMessageContentPtr content(new SharedMessageContent(
-        packet.topic_name, packet.payload, packet.qos, packet.retain, packet.dup,
-        packet.properties, sender_client_id, global_allocator_));
-    std::unordered_map<uint8_t, SharedMessageContentPtr> shaped;
-    std::vector<MQTTString> live_ids;
-    std::vector<SharedMessageContentPtr> live_outbound;
-    live_ids.reserve(planned.size());
-    live_outbound.reserve(planned.size());
-    for (const PlannedDelivery& delivery : planned) {
-      if (persisted_target_contains(persisted_targets, delivery.client_id)) {
-        continue;
-      }
-      ++fanout.matched;
-      SharedMessageContentPtr outbound = content;
-      if (delivery.qos != packet.qos || delivery.retain != packet.retain) {
-        const uint8_t key = static_cast<uint8_t>((delivery.qos << 1) | (delivery.retain ? 1 : 0));
-        std::unordered_map<uint8_t, SharedMessageContentPtr>::iterator found = shaped.find(key);
-        if (found == shaped.end()) {
-          // 降级或改写后的投递是一条新报文，不能沿用入站重传的 DUP。
-          outbound = SharedMessageContentPtr(new SharedMessageContent(
-              packet.topic_name, packet.payload, delivery.qos, delivery.retain, false,
-              packet.properties, sender_client_id, global_allocator_));
-          shaped.emplace(key, outbound);
-        } else {
-          outbound = found->second;
+    if (!delivered_direct) {
+      SharedMessageContentPtr content(new SharedMessageContent(
+          packet.topic_name, packet.payload, packet.qos, packet.retain, packet.dup,
+          packet.properties, sender_client_id, global_allocator_));
+      std::unordered_map<uint8_t, SharedMessageContentPtr> shaped;
+      std::vector<MQTTString> live_ids;
+      std::vector<SharedMessageContentPtr> live_outbound;
+      live_ids.reserve(planned.size());
+      live_outbound.reserve(planned.size());
+      for (const PlannedDelivery& delivery : planned) {
+        if (persisted_target_contains(persisted_targets, delivery.client_id)) {
+          continue;
         }
-      }
-      live_ids.push_back(delivery.client_id);
-      live_outbound.push_back(outbound);
-    }
-    std::vector<ClientRoute> routes;
-    resolve_client_routes(live_ids, routes);
-    const int effective_wait = packet.retain ? 0 : backpressure_wait_ms;
-    const int64_t begin_ms = steady_ms_now();
-    const int64_t deadline_ms =
-        effective_wait > 0 ? begin_ms + static_cast<int64_t>(effective_wait) : begin_ms;
-    bool counted_wait = false;
-    int64_t waited_ms = 0;
-    const std::string sender = from_mqtt_string(sender_client_id);
-    for (size_t i = 0; i < live_ids.size(); ++i) {
-      const ClientRoute& route = routes[i];
-      if (route.manager == NULL) {
-        ++fanout.unavailable;
-      } else {
-        const int64_t now_ms = steady_ms_now();
-        const bool self_target = from_mqtt_string(live_ids[i]) == sender;
-        const bool high =
-            route.budget && route.budget->queued.load(std::memory_order_relaxed) >= session_high_;
-        const bool stalled = route.budget && budget_is_stalled(*route.budget, now_ms, session_low_);
-        if (effective_wait > 0 && high && !self_target && !stalled && now_ms < deadline_ms) {
-          const int64_t before_ms = steady_ms_now();
-          await_target_drain(route, deadline_ms);
-          const int64_t after_ms = steady_ms_now();
-          counted_wait = true;
-          if (after_ms > before_ms) {
-            waited_ms += after_ms - before_ms;
+        ++fanout.matched;
+        SharedMessageContentPtr outbound = content;
+        if (delivery.qos != packet.qos || delivery.retain != packet.retain) {
+          const uint8_t key = static_cast<uint8_t>((delivery.qos << 1) | (delivery.retain ? 1 : 0));
+          std::unordered_map<uint8_t, SharedMessageContentPtr>::iterator found = shaped.find(key);
+          if (found == shaped.end()) {
+            // 降级或改写后的投递是一条新报文，不能沿用入站重传的 DUP。
+            outbound = SharedMessageContentPtr(new SharedMessageContent(
+                packet.topic_name, packet.payload, delivery.qos, delivery.retain, false,
+                packet.properties, sender_client_id, global_allocator_));
+            shaped.emplace(key, outbound);
+          } else {
+            outbound = found->second;
           }
         }
-        const int one =
-            route.manager->enqueue_shared_message(live_outbound[i], live_ids[i], route.budget);
-        if (one == MQ_SUCCESS) {
-          ++forwarded_count;
-          ++fanout.accepted;
-        } else if (one == MQ_ERR_QUEUE_FULL) {
-          ++fanout.rejected_quota;
-        } else if (one == MQ_ERR_NOT_FOUND_V2) {
+        live_ids.push_back(delivery.client_id);
+        live_outbound.push_back(outbound);
+      }
+      std::vector<ClientRoute> routes;
+      resolve_client_routes(live_ids, routes);
+      const int effective_wait = packet.retain ? 0 : backpressure_wait_ms;
+      const int64_t begin_ms = steady_ms_now();
+      const int64_t deadline_ms =
+          effective_wait > 0 ? begin_ms + static_cast<int64_t>(effective_wait) : begin_ms;
+      bool counted_wait = false;
+      int64_t waited_ms = 0;
+      const std::string sender = from_mqtt_string(sender_client_id);
+      for (size_t i = 0; i < live_ids.size(); ++i) {
+        const ClientRoute& route = routes[i];
+        if (route.manager == NULL) {
           ++fanout.unavailable;
+        } else {
+          const int64_t now_ms = steady_ms_now();
+          const bool self_target = from_mqtt_string(live_ids[i]) == sender;
+          const bool high =
+              route.budget && route.budget->queued.load(std::memory_order_relaxed) >= session_high_;
+          const bool stalled =
+              route.budget && budget_is_stalled(*route.budget, now_ms, session_low_);
+          if (effective_wait > 0 && high && !self_target && !stalled && now_ms < deadline_ms) {
+            const int64_t before_ms = steady_ms_now();
+            await_target_drain(route, deadline_ms);
+            const int64_t after_ms = steady_ms_now();
+            counted_wait = true;
+            if (after_ms > before_ms) {
+              waited_ms += after_ms - before_ms;
+            }
+          }
+          int one = MQ_SUCCESS;
+          const SharedMessageContentPtr& outbound = live_outbound[i];
+          one = route.manager->enqueue_shared_message(outbound, live_ids[i], route.budget);
+          if (one == MQ_SUCCESS) {
+            ++forwarded_count;
+            ++fanout.accepted;
+          } else if (one == MQ_ERR_QUEUE_FULL) {
+            ++fanout.rejected_quota;
+          } else if (one == MQ_ERR_NOT_FOUND_V2) {
+            ++fanout.unavailable;
+          }
         }
       }
-    }
-    if (counted_wait) {
-      note_publish_backpressure(1, waited_ms > 0 ? static_cast<uint64_t>(waited_ms) : 0);
+      if (counted_wait) {
+        note_publish_backpressure(1, waited_ms > 0 ? static_cast<uint64_t>(waited_ms) : 0);
+      }
     }
   } catch (const std::bad_alloc&) {
     LOG_WARN("Insufficient memory while queuing PUBLISH fanout");
@@ -2856,10 +2943,10 @@ int GlobalSessionManager::forward_publish_by_topic_shared(const MQTTString& topi
         if (delivery.qos == content->qos && delivery.retain == content->retain) {
           shaped.emplace(key, content);
         } else {
-          shaped.emplace(key, SharedMessageContentPtr(new SharedMessageContent(
-                                  content->topic_name, content->payload, delivery.qos,
-                                  delivery.retain, false, content->properties,
-                                  content->sender_client_id, global_allocator_)));
+          shaped.emplace(
+              key, SharedMessageContentPtr(new SharedMessageContent(
+                       content->topic_name, content->payload, delivery.qos, delivery.retain, false,
+                       content->properties, content->sender_client_id, global_allocator_)));
         }
       }
     }
@@ -3196,27 +3283,50 @@ int GlobalSessionManager::get_client_subscriptions(const MQTTString& client_id,
 int GlobalSessionManager::find_topic_subscribers(const MQTTString& topic,
                                                  std::vector<SubscriberInfo>& subscribers) const
 {
+  int ret = MQ_SUCCESS;
   subscribers.clear();
 
   if (!topic_tree_) {
     LOG_ERROR("Topic tree not initialized");
-    return MQ_ERR_INTERNAL;
+    ret = MQ_ERR_INTERNAL;
+  } else {
+    struct TopicSubscriberCache
+    {
+      bool valid;
+      uint64_t generation;
+      std::string topic;
+      std::vector<SubscriberInfo> subscribers;
+      TopicSubscriberCache() : valid(false), generation(0) {}
+    };
+    static thread_local TopicSubscriberCache cache;
+    const std::string topic_key = from_mqtt_string(topic);
+    const uint64_t generation = topic_tree_->match_generation();
+    if (cache.valid && cache.generation == generation && cache.topic == topic_key) {
+      subscribers = cache.subscribers;
+    } else {
+      TopicMatchResult result(global_allocator_);
+      ret = topic_tree_->find_subscribers(topic, result);
+      if (MQ_FAIL(ret)) {
+        LOG_ERROR("Failed to find topic subscribers: {}", ret);
+      } else {
+        subscribers.reserve(result.subscribers.size());
+        for (const auto& subscriber : result.subscribers) {
+          subscribers.push_back(subscriber);
+        }
+        const uint64_t after = topic_tree_->match_generation();
+        if (after == generation) {
+          cache.valid = true;
+          cache.generation = generation;
+          cache.topic = topic_key;
+          cache.subscribers = subscribers;
+        } else {
+          cache.valid = false;
+        }
+      }
+    }
   }
 
-  TopicMatchResult result(global_allocator_);
-  int ret = topic_tree_->find_subscribers(topic, result);
-  if (MQ_FAIL(ret)) {
-    LOG_ERROR("Failed to find topic subscribers: {}", ret);
-    return ret;
-  }
-
-  // 转换分配器类型
-  subscribers.reserve(result.subscribers.size());
-  for (const auto& subscriber : result.subscribers) {
-    subscribers.push_back(subscriber);
-  }
-
-  return MQ_SUCCESS;
+  return ret;
 }
 
 int GlobalSessionManager::get_topic_tree_stats(size_t& subscriber_count, size_t& node_count) const
@@ -3275,28 +3385,29 @@ size_t GlobalSessionManager::get_thread_count() const
 int GlobalSessionManager::get_total_handler_count(size_t& total_count) const
 {
   ReadLockGuard lock(managers_mutex_);
-  
+
   total_count = 0;
   for (const ThreadLocalSessionManager* manager : thread_manager_array_) {
     total_count += manager->get_handler_count();
   }
-  
+
   return MQ_SUCCESS;
 }
 
 int GlobalSessionManager::get_total_pending_message_count(size_t& total_count) const
 {
   ReadLockGuard lock(managers_mutex_);
-  
+
   total_count = 0;
   for (const ThreadLocalSessionManager* manager : thread_manager_array_) {
     total_count += manager->get_pending_message_count();
   }
-  
+
   return MQ_SUCCESS;
 }
 
-void GlobalSessionManager::set_event_forwarding_service(events::EventForwardingService* forwarding_service)
+void GlobalSessionManager::set_event_forwarding_service(
+    events::EventForwardingService* forwarding_service)
 {
   event_forwarding_service_ = forwarding_service;
   LOG_INFO("Event forwarding service set: {}", (forwarding_service ? "enabled" : "disabled"));
@@ -3304,10 +3415,8 @@ void GlobalSessionManager::set_event_forwarding_service(events::EventForwardingS
 
 void GlobalSessionManager::trigger_login_event(const MQTTString& client_id,
                                                const MQTTString& username,
-                                               const MQTTString& protocol_version,
-                                               int keep_alive,
-                                               bool clean_session,
-                                               const MQTTString& client_ip,
+                                               const MQTTString& protocol_version, int keep_alive,
+                                               bool clean_session, const MQTTString& client_ip,
                                                int client_port)
 {
   if (!(!event_forwarding_service_ || !event_forwarding_service_->isEnabled())) {
@@ -3329,12 +3438,9 @@ void GlobalSessionManager::trigger_login_event(const MQTTString& client_id,
 
 void GlobalSessionManager::trigger_logout_event(const MQTTString& client_id,
                                                 const MQTTString& reason,
-                                                int session_duration_seconds,
-                                                int64_t bytes_sent,
-                                                int64_t bytes_received,
-                                                int messages_sent,
-                                                int messages_received,
-                                                const MQTTString& client_ip,
+                                                int session_duration_seconds, int64_t bytes_sent,
+                                                int64_t bytes_received, int messages_sent,
+                                                int messages_received, const MQTTString& client_ip,
                                                 int client_port)
 {
   if (!(!event_forwarding_service_ || !event_forwarding_service_->isEnabled())) {
@@ -3357,14 +3463,10 @@ void GlobalSessionManager::trigger_logout_event(const MQTTString& client_id,
 }
 
 void GlobalSessionManager::trigger_publish_event(const MQTTString& client_id,
-                                                 const MQTTString& topic,
-                                                 int qos,
-                                                 bool retain,
-                                                 bool duplicate,
-                                                 int payload_size,
+                                                 const MQTTString& topic, int qos, bool retain,
+                                                 bool duplicate, int payload_size,
                                                  const MQTTVector<uint8_t>& payload,
-                                                 const MQTTString& client_ip,
-                                                 int client_port)
+                                                 const MQTTString& client_ip, int client_port)
 {
   if (!(!event_forwarding_service_ || !event_forwarding_service_->isEnabled())) {
     // Create publish event data
@@ -3420,7 +3522,7 @@ int GlobalSessionManager::set_cluster_config(const ClusterConfig& cluster_config
       if (!forwarding_client_) {
         ForwardingConnectionPool::Config pool_config;
         pool_config.pool_size_per_target = cluster_config_.forwarding_pool_size;
-        pool_config.idle_timeout_ms      = cluster_config_.forwarding_idle_timeout_ms;
+        pool_config.idle_timeout_ms = cluster_config_.forwarding_idle_timeout_ms;
         forwarding_pool_.reset(new ForwardingConnectionPool(global_allocator_, pool_config));
         forwarding_client_.reset(
             new MQTTForwardingRpcClient(global_allocator_, forwarding_pool_.get()));
@@ -3429,8 +3531,7 @@ int GlobalSessionManager::set_cluster_config(const ClusterConfig& cluster_config
         (void)forwarding_service_->stop();
         forwarding_service_.reset(nullptr);
       }
-      forwarding_service_.reset(new MQTTForwardingService(global_allocator_,
-                                                          this,
+      forwarding_service_.reset(new MQTTForwardingService(global_allocator_, this,
                                                           cluster_config_.forwarding_host,
                                                           cluster_config_.forwarding_port));
       ret = forwarding_service_->start();
@@ -3485,8 +3586,10 @@ int GlobalSessionManager::register_with_router()
   } else {
     request.server_id = to_mqtt_string(cluster_config_.server_id, global_allocator_);
     request.token = to_mqtt_string(cluster_config_.server_token, global_allocator_);
-    request.timestamp_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count());
+    request.timestamp_ms =
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count());
     request.nonce = to_mqtt_string(
         cluster_config_.server_id + "-" + std::to_string(request.timestamp_ms), global_allocator_);
     request.host = to_mqtt_string(cluster_config_.forwarding_host, global_allocator_);
@@ -3514,10 +3617,9 @@ int GlobalSessionManager::heartbeat_with_router()
 }
 
 int GlobalSessionManager::notify_router_client_connect(const MQTTString& client_id,
-                                                      const MQTTString& username,
-                                                      uint32_t protocol_version,
-                                                      uint32_t keep_alive,
-                                                      bool clean_session)
+                                                       const MQTTString& username,
+                                                       uint32_t protocol_version,
+                                                       uint32_t keep_alive, bool clean_session)
 {
   int ret = MQ_SUCCESS;
   MQTTRouterRpcClient::ClientConnectRequest request(global_allocator_);
@@ -3538,7 +3640,7 @@ int GlobalSessionManager::notify_router_client_connect(const MQTTString& client_
 }
 
 int GlobalSessionManager::notify_router_client_disconnect(const MQTTString& client_id,
-                                                         const MQTTString& disconnect_reason)
+                                                          const MQTTString& disconnect_reason)
 {
   int ret = MQ_SUCCESS;
   MQTTRouterRpcClient::ClientDisconnectRequest request(global_allocator_);
@@ -3555,7 +3657,8 @@ int GlobalSessionManager::notify_router_client_disconnect(const MQTTString& clie
   return ret;
 }
 
-int GlobalSessionManager::subscribe_topic_with_router(const MQTTString& topic_filter, const MQTTString& client_id, uint8_t qos)
+int GlobalSessionManager::subscribe_topic_with_router(const MQTTString& topic_filter,
+                                                      const MQTTString& client_id, uint8_t qos)
 {
   SubscriptionOptions options;
   options.qos = qos;
@@ -3563,15 +3666,14 @@ int GlobalSessionManager::subscribe_topic_with_router(const MQTTString& topic_fi
 }
 
 int GlobalSessionManager::subscribe_topic_with_router(const MQTTString& topic_filter,
-                                                     const MQTTString& client_id,
-                                                     const SubscriptionOptions& options)
+                                                      const MQTTString& client_id,
+                                                      const SubscriptionOptions& options)
 {
   return subscribe_topic_cluster(topic_filter, client_id, options);
 }
 
 int GlobalSessionManager::subscribe_topic_cluster(const MQTTString& topic_filter,
-                                                  const MQTTString& client_id,
-                                                  uint8_t qos)
+                                                  const MQTTString& client_id, uint8_t qos)
 {
   SubscriptionOptions options;
   options.qos = qos;
@@ -3613,14 +3715,16 @@ int GlobalSessionManager::subscribe_topic_cluster(const MQTTString& topic_filter
   return subscribe_topic(topic_filter, client_id, options);
 }
 
-int GlobalSessionManager::unsubscribe_topic_with_router(const MQTTString& topic_filter, const MQTTString& client_id)
+int GlobalSessionManager::unsubscribe_topic_with_router(const MQTTString& topic_filter,
+                                                        const MQTTString& client_id)
 {
   int ret = MQ_SUCCESS;
   ret = unsubscribe_topic_cluster(topic_filter, client_id);
   return ret;
 }
 
-int GlobalSessionManager::unsubscribe_topic_cluster(const MQTTString& topic_filter, const MQTTString& client_id)
+int GlobalSessionManager::unsubscribe_topic_cluster(const MQTTString& topic_filter,
+                                                    const MQTTString& client_id)
 {
   int ret = MQ_SUCCESS;
   MQTTRouterRpcClient::UnsubscribeRequest request(global_allocator_);
@@ -3653,8 +3757,10 @@ int GlobalSessionManager::unsubscribe_topic_cluster(const MQTTString& topic_filt
           if (MQ_SUCCESS != ret) {
             int restore_ret = subscribe_topic(topic_filter, client_id, restored);
             if (MQ_SUCCESS != restore_ret) {
-              LOG_WARN("Failed to restore local subscription after router unsubscribe failure, topic={}, client_id={}, restore_ret={}",
-                       from_mqtt_string(topic_filter), from_mqtt_string(client_id), restore_ret);
+              LOG_WARN(
+                  "Failed to restore local subscription after router unsubscribe failure, "
+                  "topic={}, client_id={}, restore_ret={}",
+                  from_mqtt_string(topic_filter), from_mqtt_string(client_id), restore_ret);
             }
           }
         }
@@ -3670,8 +3776,9 @@ int GlobalSessionManager::unsubscribe_topic_cluster(const MQTTString& topic_filt
   return ret;
 }
 
-int GlobalSessionManager::forward_publish_via_router(const MQTTString& topic, const PublishPacket& packet,
-                                                    const MQTTString& sender_client_id)
+int GlobalSessionManager::forward_publish_via_router(const MQTTString& topic,
+                                                     const PublishPacket& packet,
+                                                     const MQTTString& sender_client_id)
 {
   FanoutResult fanout;
   return forward_publish_via_router(topic, packet, sender_client_id, fanout);
@@ -3733,8 +3840,8 @@ int GlobalSessionManager::forward_publish_cluster(const MQTTString& topic,
     request.publisher_server_id = server_id_;
     request.publisher_client_id = sender_client_id;
     request.message_id = 0;
-    request.trace_id = to_mqtt_string(from_mqtt_string(server_id_) + ":" + from_mqtt_string(sender_client_id),
-                                      global_allocator_);
+    request.trace_id = to_mqtt_string(
+        from_mqtt_string(server_id_) + ":" + from_mqtt_string(sender_client_id), global_allocator_);
     if (!packet.payload.empty()) {
       request.payload = packet.payload;
     }
@@ -3759,21 +3866,14 @@ int GlobalSessionManager::forward_publish_cluster(const MQTTString& topic,
             expiry_deadline_unix_ms =
                 packet.properties.message_expiry_interval == 0
                     ? now_ms - 1
-                    : now_ms + static_cast<int64_t>(packet.properties.message_expiry_interval) * 1000;
+                    : now_ms +
+                          static_cast<int64_t>(packet.properties.message_expiry_interval) * 1000;
           }
-          ret = forwarding_client_->forward_publish(from_mqtt_string(targets[i].host),
-                                                    targets[i].forwarding_port,
-                                                    server_id_,
-                                                    sender_client_id,
-                                                    topic,
-                                                    packet.payload,
-                                                    packet.qos,
-                                                    packet.retain,
-                                                    request.message_id,
-                                                    request.trace_id,
-                                                    remote_delivered_count,
-                                                    has_message_expiry,
-                                                    expiry_deadline_unix_ms);
+          ret = forwarding_client_->forward_publish(
+              from_mqtt_string(targets[i].host), targets[i].forwarding_port, server_id_,
+              sender_client_id, topic, packet.payload, packet.qos, packet.retain,
+              request.message_id, request.trace_id, remote_delivered_count, has_message_expiry,
+              expiry_deadline_unix_ms);
           if (MQ_SUCCESS == ret) {
             account_remote_delivery(delivered_count, remote_delivered_count, fanout);
           }
