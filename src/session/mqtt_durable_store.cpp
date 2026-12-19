@@ -495,6 +495,31 @@ struct DurableStore::Impl
     }
     s->pending.erase(entry);
   }
+  struct SessionBacklog
+  {
+    size_t messages = 0;
+    size_t bytes = 0;
+    bool ack_pending = false;
+  };
+  SessionBacklog session_backlog(const Session& s)
+  {
+    SessionBacklog backlog;
+    for (const auto& entry : s.pending) {
+      if (entry.second.ack_pending) {
+        backlog.ack_pending = true;
+        continue;
+      }
+      ++backlog.messages;
+      backlog.bytes += entry.second.message->wire.size();
+    }
+    return backlog;
+  }
+  bool session_quota_full(size_t wire_size, const SessionBacklog& backlog)
+  {
+    return backlog.messages >= config.max_messages_per_session ||
+           wire_size > config.max_bytes_per_session ||
+           backlog.bytes > config.max_bytes_per_session - wire_size;
+  }
   void erase_session(const std::shared_ptr<Session>& s)
   {
     notify(s);
@@ -1155,10 +1180,13 @@ DurableStore::Result DurableStore::enqueue_directed(const std::string& client, u
           r->error = "empty directed publish";
           return {};
         }
-        if (s->overflow_sequence || s->pending.size() >= v.config.max_messages_per_session ||
-            wire.size() > v.config.max_bytes_per_session ||
-            s->bytes > v.config.max_bytes_per_session - wire.size())
+        const Impl::SessionBacklog backlog = v.session_backlog(*s);
+        if (s->overflow_sequence || v.session_quota_full(wire.size(), backlog)) {
+          // PUBACK 已收到但确认日志还没落盘时，不能把健康会话算成积压超限。
+          if (!s->overflow_sequence && backlog.ack_pending && s->online)
+            throw Deferred();
           throw journal::AdmissionFull("persistent client backlog exhausted");
+        }
         v.check_metadata(0, v.pending + 1, wire.size());
         if (v.pending >= v.config.max_messages || wire.size() > v.config.max_bytes ||
             v.bytes > v.config.max_bytes - wire.size())
@@ -1533,9 +1561,12 @@ DurableStore::Result DurableStore::publish(const std::string& topic, const std::
               throw journal::AdmissionFull("isolated session requires gap recovery");
             continue;
           }
-          const bool full = s->pending.size() >= v.config.max_messages_per_session ||
-                            wire.size() > v.config.max_bytes_per_session ||
-                            s->bytes > v.config.max_bytes_per_session - wire.size();
+          const Impl::SessionBacklog backlog = v.session_backlog(*s);
+          const bool full = v.session_quota_full(wire.size(), backlog);
+          if (full && backlog.ack_pending && s->online) {
+            // 快消费者已经确认，只是确认还在 fdatasync。先等落盘，再决定是否隔离。
+            throw Deferred();
+          }
           if (full) {
             if (v.config.overflow_policy == "reject")
               throw journal::AdmissionFull("persistent client backlog exhausted");
