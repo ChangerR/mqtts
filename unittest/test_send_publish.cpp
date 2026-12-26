@@ -1,3 +1,4 @@
+#include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cassert>
@@ -438,6 +439,64 @@ void test_send_publish_socketpair_allocator_unchanged()
             << " bytes)" << std::endl;
 }
 
+void on_qos0_lock_alarm(int)
+{
+  _exit(99);
+}
+
+void test_try_send_publish_qos0_bad_alloc_releases_write_lock()
+{
+  std::cout << "Testing try_send_publish_qos0 bad_alloc releases the write lock..." << std::endl;
+
+  int fds[2] = {-1, -1};
+  assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+
+  MQTTAllocator allocator("qos0_bad_alloc", MQTTMemoryTag::MEM_TAG_CLIENT, 64 * 1024);
+  MQTTSocket sock(fds[0]);
+  sock.set_nonblocking();
+  mqtt::MQTTProtocolHandler handler(&allocator);
+  assert(handler.init(&sock, "127.0.0.1", 1883) == MQ_SUCCESS);
+  std::shared_ptr<mqtt::SessionQueueBudget> budget(new mqtt::SessionQueueBudget());
+  handler.set_queue_budget(budget);
+
+  const std::string topic_str = "test/qos0-bad-alloc";
+  const std::string payload_str(32, 'q');
+  mqtt::MQTTString topic(topic_str.begin(), topic_str.end(), mqtt::MQTTStrAllocator(&allocator));
+  mqtt::MQTTByteVector payload(payload_str.begin(), payload_str.end(),
+                               mqtt::MQTTSTLAllocator<uint8_t>(&allocator));
+  mqtt::Properties empty_props(&allocator);
+  assert(handler.try_send_publish_qos0(topic, payload, false, empty_props) == MQ_SUCCESS);
+  drain_socket(fds[1]);
+
+  handler.observe_client_flow(5, 65535, 128);
+  MQTTAllocator unlimited("qos0_bad_alloc_src", MQTTMemoryTag::MEM_TAG_CLIENT, 0);
+  mqtt::Properties heavy(&unlimited);
+  const std::string huge(256, 'u');
+  heavy.user_properties.emplace_back(
+      mqtt::MQTTString("k", mqtt::MQTTStrAllocator(&unlimited)),
+      mqtt::MQTTString(huge.begin(), huge.end(), mqtt::MQTTStrAllocator(&unlimited)));
+  const size_t remain = allocator.get_memory_limit() - allocator.get_memory_usage();
+  void* hold = remain > 0 ? allocator.allocate(remain) : NULL;
+  assert(hold != NULL || remain == 0);
+
+  ::signal(SIGALRM, on_qos0_lock_alarm);
+  ::alarm(3);
+  const int qos0_ret = handler.try_send_publish_qos0(topic, payload, false, heavy);
+  if (hold != NULL) {
+    allocator.deallocate(hold, remain);
+  }
+  assert(qos0_ret == MQ_ERR_MEMORY_ALLOC);
+  assert(!sock.is_connected());
+
+  const int send_ret = handler.send_publish(topic, payload, 0, false, false);
+  ::alarm(0);
+  assert(send_ret != MQ_SUCCESS);
+  assert(budget->send_blocked.load() == 0);
+
+  ::close(fds[1]);
+  std::cout << "try_send_publish_qos0 bad_alloc write-lock test passed" << std::endl;
+}
+
 void test_slow_reader_deadline_and_close()
 {
   for (bool cancel : {false, true}) {
@@ -591,6 +650,7 @@ int main()
     test_publish_serialization_large_payload();
     test_allocated_packet_nested_publish_returns_to_baseline();
     test_send_publish_socketpair_allocator_unchanged();
+    test_try_send_publish_qos0_bad_alloc_releases_write_lock();
     test_slow_reader_deadline_and_close();
     test_persistent_connection_has_one_packet_id_owner();
 

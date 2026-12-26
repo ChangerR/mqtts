@@ -159,39 +159,41 @@ void MQTTProtocolHandler::note_queue_stall(void* arg)
       budget->stall_started_ms.compare_exchange_strong(started, now_ms, std::memory_order_release,
                                                        std::memory_order_relaxed);
     }
+    // 等待期间只靠 send_blocked 和 20ms 宽限期。这里不写 last_stall_ms：瞬时 EAGAIN
+    // 一旦先清 send_blocked 再清时间戳，发布线程会把健康订阅者当成慢消费者并灌满配额。
     budget->send_blocked.store(1, std::memory_order_release);
-    budget->last_stall_ms.store(now_ms, std::memory_order_release);
   }
 }
 
 void MQTTProtocolHandler::finish_queue_send(int result, bool blocked)
 {
-  if (!queue_budget_) {
-    return;
-  }
-  queue_budget_->send_blocked.store(0, std::memory_order_release);
-  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now().time_since_epoch())
-                             .count();
-  const int64_t started = queue_budget_->stall_started_ms.load(std::memory_order_acquire);
-  const bool sustained = started != 0 && (now_ms - started) >= kTransientStallGraceMs;
-  queue_budget_->stall_started_ms.store(0, std::memory_order_release);
-  if (result == 0) {
-    // 字节已经进内核缓冲。等待过程中打上的 stall 到此为止，健康订阅者恢复背压。
-    int64_t last = queue_budget_->last_stall_ms.load(std::memory_order_acquire);
-    if (last != 0) {
-      queue_budget_->last_stall_ms.compare_exchange_strong(
-          last, static_cast<int64_t>(0), std::memory_order_release, std::memory_order_relaxed);
+  if (queue_budget_) {
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    const int64_t started = queue_budget_->stall_started_ms.load(std::memory_order_acquire);
+    const bool sustained = started != 0 && (now_ms - started) >= kTransientStallGraceMs;
+    // 先改 last_stall_ms，再清 send_blocked。反过来会留下一个窗口：send_blocked 已是 0，
+    // 时间戳还在，budget_is_stalled 走 100ms 分支，快订阅者的背压被关掉。
+    if (result == 0) {
+      // 字节已经进内核缓冲。等待过程中的 stall 到此为止，健康订阅者恢复背压。
+      int64_t last = queue_budget_->last_stall_ms.load(std::memory_order_acquire);
+      if (last != 0) {
+        queue_budget_->last_stall_ms.compare_exchange_strong(
+            last, static_cast<int64_t>(0), std::memory_order_release, std::memory_order_relaxed);
+      }
+    } else if (blocked && sustained) {
+      queue_budget_->last_stall_ms.store(now_ms, std::memory_order_release);
+    } else if (blocked) {
+      // 瞬时 EAGAIN 已经返回。不要留下 100ms 窗口，否则快订阅者会被当成慢消费者。
+      int64_t last = queue_budget_->last_stall_ms.load(std::memory_order_acquire);
+      if (last != 0) {
+        queue_budget_->last_stall_ms.compare_exchange_strong(
+            last, static_cast<int64_t>(0), std::memory_order_release, std::memory_order_relaxed);
+      }
     }
-  } else if (blocked && sustained) {
-    queue_budget_->last_stall_ms.store(now_ms, std::memory_order_release);
-  } else if (blocked) {
-    // 瞬时 EAGAIN 已经返回。不要留下 100ms 窗口，否则快订阅者会被当成慢消费者。
-    int64_t last = queue_budget_->last_stall_ms.load(std::memory_order_acquire);
-    if (last != 0) {
-      queue_budget_->last_stall_ms.compare_exchange_strong(
-          last, static_cast<int64_t>(0), std::memory_order_release, std::memory_order_relaxed);
-    }
+    queue_budget_->send_blocked.store(0, std::memory_order_release);
+    queue_budget_->stall_started_ms.store(0, std::memory_order_release);
   }
 }
 
