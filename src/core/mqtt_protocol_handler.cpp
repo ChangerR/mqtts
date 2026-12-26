@@ -2874,47 +2874,69 @@ int MQTTProtocolHandler::try_send_publish_qos0(const MQTTString& topic,
     if (!write_lock_acquired_.compare_exchange_strong(expected, true)) {
       ret = MQ_ERR_SOCKET_TIMEOUT;
     } else {
-      const Properties* outbound = &properties;
-      qos0_header_->clear();
-      ret = parser_->serialize_publish_header(topic, 0, retain, false, 0, *outbound, payload.size(),
-                                              *qos0_header_);
-      if (ret != 0 && ret != MQ_ERR_PACKET_TOO_LARGE) {
-        LOG_ERROR("Failed to serialize PUBLISH packet for client {}:{}, error: {}",
-                  client_ip_.c_str(), client_port_, ret);
-      }
-      size_t wire_size = qos0_header_->size() + payload.size();
-      if (MQ_SUCC(ret) && outbound_exceeds_client_maximum(wire_size)) {
-        Properties trimmed(allocator_);
-        trimmed = properties;
-        omit_optional_outbound_properties(trimmed);
-        outbound = &trimmed;
+      struct WriteLockReleaseGuard
+      {
+        std::atomic<bool>* acquired_;
+        CoroCondition* condition_;
+        WriteLockReleaseGuard(std::atomic<bool>* acquired, CoroCondition* condition)
+            : acquired_(acquired), condition_(condition)
+        {
+        }
+        ~WriteLockReleaseGuard()
+        {
+          acquired_->store(false);
+          condition_->broadcast();
+        }
+        WriteLockReleaseGuard(const WriteLockReleaseGuard&) = delete;
+        WriteLockReleaseGuard& operator=(const WriteLockReleaseGuard&) = delete;
+      };
+      WriteLockReleaseGuard write_lock_guard(&write_lock_acquired_, &write_lock_condition_);
+      try {
+        const Properties* outbound = &properties;
+        qos0_header_->clear();
         ret = parser_->serialize_publish_header(topic, 0, retain, false, 0, *outbound,
                                                 payload.size(), *qos0_header_);
-        wire_size = qos0_header_->size() + payload.size();
-      }
-      if (ret == MQ_ERR_PACKET_TOO_LARGE || outbound_exceeds_client_maximum(wire_size) ||
-          wire_size > maximum_packet_size_) {
-        if (session_manager_) {
-          session_manager_->note_outbound_packet_size_drop();
+        if (ret != 0 && ret != MQ_ERR_PACKET_TOO_LARGE) {
+          LOG_ERROR("Failed to serialize PUBLISH packet for client {}:{}, error: {}",
+                    client_ip_.c_str(), client_port_, ret);
         }
-        ret = MQ_ERR_PACKET_DROPPED;
-      } else if (MQ_SUCC(ret)) {
-        const int result =
-            socket_->try_send_parts(qos0_header_->data(), static_cast<int>(qos0_header_->size()),
-                                    payload.data(), static_cast<int>(payload.size()));
-        const bool blocked = socket_->take_send_blocked();
-        finish_queue_send(result, blocked);
-        if (result == 0) {
+        size_t wire_size = qos0_header_->size() + payload.size();
+        if (MQ_SUCC(ret) && outbound_exceeds_client_maximum(wire_size)) {
+          Properties trimmed(allocator_);
+          trimmed = properties;
+          omit_optional_outbound_properties(trimmed);
+          outbound = &trimmed;
+          ret = parser_->serialize_publish_header(topic, 0, retain, false, 0, *outbound,
+                                                  payload.size(), *qos0_header_);
+          wire_size = qos0_header_->size() + payload.size();
+        }
+        if (ret == MQ_ERR_PACKET_TOO_LARGE || outbound_exceeds_client_maximum(wire_size) ||
+            wire_size > maximum_packet_size_) {
           if (session_manager_) {
-            session_manager_->note_bytes_sent(wire_size);
-            session_manager_->note_publish_sent(payload.size());
+            session_manager_->note_outbound_packet_size_drop();
           }
+          ret = MQ_ERR_PACKET_DROPPED;
+        } else if (MQ_SUCC(ret)) {
+          const int result =
+              socket_->try_send_parts(qos0_header_->data(), static_cast<int>(qos0_header_->size()),
+                                      payload.data(), static_cast<int>(payload.size()));
+          const bool blocked = socket_->take_send_blocked();
+          finish_queue_send(result, blocked);
+          if (result == 0) {
+            if (session_manager_) {
+              session_manager_->note_bytes_sent(wire_size);
+              session_manager_->note_publish_sent(payload.size());
+            }
+          }
+          ret = result;
         }
-        ret = result;
+      } catch (const std::bad_alloc&) {
+        ret = MQ_ERR_MEMORY_ALLOC;
       }
-      write_lock_acquired_.store(false);
-      write_lock_condition_.broadcast();
     }
+  }
+  if (ret == MQ_ERR_MEMORY_ALLOC) {
+    ret = close_for_memory_budget();
   }
   return ret;
 }

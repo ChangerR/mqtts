@@ -555,10 +555,7 @@ void ThreadLocalSessionManager::release_queued(std::shared_ptr<SessionQueueBudge
       }
     }
   }
-  const size_t total = queued_total_.load(std::memory_order_relaxed);
-  if (total > 0) {
-    queued_total_.fetch_sub(1, std::memory_order_relaxed);
-  }
+  queued_total_.fetch_sub(1, std::memory_order_acq_rel);
   budget.reset();
 }
 
@@ -568,22 +565,40 @@ int ThreadLocalSessionManager::admit_queued(PendingMessageInfo& message)
   if (!message.quota_held) {
     const uint32_t session_cap = session_cap_.load(std::memory_order_relaxed);
     const uint32_t thread_cap = thread_cap_.load(std::memory_order_relaxed);
-    const bool session_full =
-        message.budget && message.budget->queued.load(std::memory_order_relaxed) >= session_cap;
-    const bool thread_full = queued_total_.load(std::memory_order_relaxed) >= thread_cap;
-    if (session_full || thread_full) {
-      // 发布线程会调用到目标线程的计数器。字段是 atomic，relaxed 只用于汇总。
-      protocol_counters_.publish_target_rejects.fetch_add(1, std::memory_order_relaxed);
-      log_queue_full("session or thread queue cap");
-      ret = MQ_ERR_QUEUE_FULL;
-    } else {
-      if (message.budget) {
-        message.budget->queued.fetch_add(1, std::memory_order_relaxed);
+    bool reserved_session = false;
+    if (message.budget) {
+      uint32_t queued = message.budget->queued.load(std::memory_order_relaxed);
+      while (queued < session_cap &&
+             !message.budget->queued.compare_exchange_weak(
+                 queued, queued + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
       }
-      queued_total_.fetch_add(1, std::memory_order_relaxed);
+      if (queued >= session_cap) {
+        ret = MQ_ERR_QUEUE_FULL;
+      } else {
+        reserved_session = true;
+      }
+    }
+    if (MQ_SUCC(ret)) {
+      size_t total = queued_total_.load(std::memory_order_relaxed);
+      while (total < thread_cap &&
+             !queued_total_.compare_exchange_weak(total, total + 1, std::memory_order_acq_rel,
+                                                  std::memory_order_relaxed)) {
+      }
+      if (total >= thread_cap) {
+        if (reserved_session) {
+          message.budget->queued.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        ret = MQ_ERR_QUEUE_FULL;
+      }
+    }
+    if (MQ_SUCC(ret)) {
       message.quota_held = true;
       message.quota_owner = this;
       message.quota_release = &release_pending_quota;
+    } else {
+      // 发布线程会调用到目标线程的计数器。字段是 atomic，relaxed 只用于汇总。
+      protocol_counters_.publish_target_rejects.fetch_add(1, std::memory_order_relaxed);
+      log_queue_full("session or thread queue cap");
     }
   }
   return ret;
@@ -1685,7 +1700,7 @@ void GlobalSessionManager::set_queue_config(uint32_t max_per_session, uint32_t m
   }
   session_cap_ = session_cap;
   thread_cap_ = thread_cap;
-  session_high_ = session_cap_ * 3 / 4;
+  session_high_ = static_cast<uint32_t>((static_cast<uint64_t>(session_cap_) * 3) / 4);
   session_low_ = session_cap_ / 4;
   backpressure_wait_ms_ = wait;
   WriteLockGuard lock(managers_mutex_);
