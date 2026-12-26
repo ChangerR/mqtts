@@ -384,7 +384,10 @@ TEST(Phase0Counters, ThreadCountersAggregateIntoJson)
                             "\"retained_delivery_truncated\"",
                             "\"publish_quota_nacks\"",
                             "\"publish_quota_acked_v3\"",
-                            "\"publish_target_rejects\""}) {
+                            "\"publish_target_rejects\"",
+                            "\"publish_backpressure_waits\"",
+                            "\"publish_backpressure_wait_ms\"",
+                            "\"queued_messages\""}) {
     EXPECT_NE(json.find(field), std::string::npos) << field;
   }
   EXPECT_NE(json.find("\"publish_received\": 2"), std::string::npos);

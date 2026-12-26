@@ -536,6 +536,34 @@ static void test_overflow_isolation(const std::string& path)
   }
 }
 
+static void test_inflight_ack_does_not_isolate_fast_consumer(const std::string& path)
+{
+  mqtt::PersistenceConfig cfg;
+  cfg.path = path;
+  cfg.overflow_policy = "isolate";
+  cfg.max_messages = 10;
+  cfg.max_messages_per_session = 2;
+  DurableStore store(cfg);
+  auto fast = store.connect("fast", "owner", false, 60);
+  assert(fast.ok && store.subscribe("fast", fast.epoch, "topic", 1).ok);
+  int64_t cursor = 0;
+  for (int i = 0; i < 6; ++i) {
+    const auto data = "message-" + std::to_string(i);
+    auto published = store.publish("topic", data, "writer", 0);
+    assert(published.ok && published.accepted_targets == 1);
+    auto delivery = store.fetch("fast", fast.epoch, cursor, 32);
+    assert(delivery.ok && delivery.deliveries.size() == 1 && delivery.deliveries[0].wire == data);
+    assert(store
+               .begin_delivery("fast", fast.epoch, delivery.deliveries[0].sequence,
+                               delivery.deliveries[0].packet_id)
+               .ok);
+    // 与 broker 的 PUBACK 路径相同：确认先入账，不等待 fdatasync。
+    assert(store.acknowledge("fast", fast.epoch, delivery.deliveries[0].packet_id, false).ok);
+    cursor = delivery.deliveries[0].sequence;
+  }
+  assert(store.statistics().isolated_sessions == 0);
+}
+
 static void test_incremental_routing_and_expiry(const std::string& path)
 {
   mqtt::PersistenceConfig cfg;
@@ -952,6 +980,7 @@ int main()
   test_retain_journal(std::string(dir) + "/retain");
   test_legacy_subscription_journal(std::string(dir) + "/legacy-options");
   test_overflow_isolation(std::string(dir) + "/overflow");
+  test_inflight_ack_does_not_isolate_fast_consumer(std::string(dir) + "/inflight-ack");
   test_incremental_routing_and_expiry(std::string(dir) + "/indexes");
   std::filesystem::remove_all(dir);
   puts(

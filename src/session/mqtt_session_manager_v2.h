@@ -3,36 +3,36 @@
 
 #include <atomic>
 #include <chrono>
-#include <memory>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "forwarding_connection_pool.h"
 #include "mqtt_allocator.h"
+#include "mqtt_config.h"
 #include "mqtt_coroutine_utils.h"
+#include "mqtt_durable_store.h"
+#include "mqtt_event_forwarding_service.h"
+#include "mqtt_event_notifier.h"
+#include "mqtt_forwarding_rpc_client.h"
+#include "mqtt_forwarding_service.h"
 #include "mqtt_message_queue.h"
-#include "mqtt_takeover.h"
-#include "mqtt_protocol_counters.h"
 #include "mqtt_parser.h"
+#include "mqtt_protocol_counters.h"
+#include "mqtt_retain_store.h"
+#include "mqtt_router_rpc_client.h"
 #include "mqtt_send_worker_pool.h"
 #include "mqtt_session_info.h"
-#include "mqtt_durable_store.h"
 #include "mqtt_stl_allocator.h"
+#include "mqtt_takeover.h"
 #include "mqtt_topic_tree.h"
-#include "mqtt_config.h"
-#include "mqtt_retain_store.h"
 #include "mqtt_will.h"
 #include "pthread_rwlock_wrapper.h"
 #include "singleton.h"
-#include "mqtt_event_forwarding_service.h"
-#include "mqtt_event_notifier.h"
-#include "forwarding_connection_pool.h"
-#include "mqtt_forwarding_rpc_client.h"
-#include "mqtt_forwarding_service.h"
-#include "mqtt_router_rpc_client.h"
 
 namespace mqtt {
 
@@ -40,7 +40,10 @@ class RetainReplayGuard
 {
  public:
   RetainReplayGuard() : flag_(nullptr) {}
-  RetainReplayGuard(RetainReplayGuard&& other) noexcept : flag_(other.flag_) { other.flag_ = nullptr; }
+  RetainReplayGuard(RetainReplayGuard&& other) noexcept : flag_(other.flag_)
+  {
+    other.flag_ = nullptr;
+  }
   RetainReplayGuard& operator=(RetainReplayGuard&& other) noexcept
   {
     if (this != &other) {
@@ -124,15 +127,18 @@ class ThreadLocalSessionManager
    */
   int enqueue_shared_message(const SharedMessageContentPtr& content,
                              const MQTTString& target_client_id);
+  int enqueue_shared_message(const SharedMessageContentPtr& content,
+                             const MQTTString& target_client_id,
+                             const std::shared_ptr<SessionQueueBudget>& budget);
 
   /**
-   * @brief 批量将共享消息内容加入待发送队列（批量优化版本）
-   * @param content 共享消息内容
-   * @param target_client_ids 目标客户端ID列表
-   * @return MQ_SUCCESS成功，其他值失败
+   * @brief 批量将共享消息内容加入待发送队列。逐条准入，返回成功入队数。
+   * rejected 是因配额拒绝的条数。内容非法时返回负错误码。
    */
   int enqueue_shared_messages(const SharedMessageContentPtr& content,
-                              const std::vector<MQTTString>& target_client_ids);
+                              const std::vector<MQTTString>& target_client_ids,
+                              const std::vector<std::shared_ptr<SessionQueueBudget>>& budgets,
+                              uint32_t& rejected);
 
   /**
    * @brief 处理待发送队列中的消息（协程友好的阻塞等待）
@@ -155,10 +161,7 @@ class ThreadLocalSessionManager
                        const std::shared_ptr<SessionTakeoverGate>& gate);
   int process_control_messages();
 
-  bool dispatcher_running() const
-  {
-    return dispatcher_running_.load(std::memory_order_acquire);
-  }
+  bool dispatcher_running() const { return dispatcher_running_.load(std::memory_order_acquire); }
   // 任意线程。调用方先在 queue_mutex_ 内入队，解锁后再调用。不在这里取队列。
   // 属主线程只 signal 条件变量，把分发协程挂上当前 active 列表，不写 eventfd。
   // 其他线程写 eventfd，由桥接协程转成同线程 signal。
@@ -170,7 +173,13 @@ class ThreadLocalSessionManager
   void wake_dispatcher_from_eventloop();
   // 仅属主线程。worker 减少 pending_count 之后调用。
   void on_worker_capacity_freed();
+  // 仅属主线程。任务离开 worker 队列（送达、失败、过期）后调用，取代 on_worker_capacity_freed。
+  void on_send_task_done(size_t worker_id, WorkerSendTask& task);
+  // 任意线程。归还一次 admit。queued 降到 session_low 及以下时清掉 last_stall_ms。
+  void release_queued(std::shared_ptr<SessionQueueBudget>& budget);
   bool has_inbox_work() const { return inbox_count_.load(std::memory_order_acquire) != 0; }
+  size_t queued_total() const { return queued_total_.load(std::memory_order_relaxed); }
+  void set_queue_limits(uint32_t session_cap, uint32_t thread_cap);
 
   /**
    * @brief 等待新消息到达（协程友好的阻塞等待）
@@ -187,6 +196,9 @@ class ThreadLocalSessionManager
 
   /**
    * @brief 获取管理的Handler数量
+   *
+   * 监控线程会读这个值。sessions_mutex_ 是协程锁，其他线程 unlock 时叫不醒等待中的
+   * 发送协程，所以这里只读原子计数，不进 sessions_。
    */
   size_t get_handler_count() const;
 
@@ -246,6 +258,8 @@ class ThreadLocalSessionManager
   int session_removal_timeout_ms_;
   mutable CoroMutex sessions_mutex_;
   std::unordered_map<std::string, std::unique_ptr<SessionInfo>> sessions_;
+  // 与 sessions_ 同步。属主线程在锁内更新，监控线程只读。
+  std::atomic<size_t> handler_count_;
 
   // 消息队列需要支持多线程访问（其他事件线程的协程会向此队列写入消息）。
   // deque 以便 submit 失败时 O(1) push_front，避免在 queue_mutex_ 下整队拷贝。
@@ -275,6 +289,27 @@ class ThreadLocalSessionManager
   std::atomic<size_t> inbox_count_;
   // 仅属主线程访问。上一轮 worker 满、没有进展，等容量释放，不自唤醒。
   bool dispatch_blocked_;
+  // 跨线程共享。已准入、尚未 release 的消息数。只用于限流，relaxed 即可。
+  std::atomic<size_t> queued_total_;
+  // 发布线程在 admit_queued 里读取，relaxed。会话上限与线程上限。
+  std::atomic<uint32_t> session_cap_;
+  std::atomic<uint32_t> thread_cap_;
+
+  // 仅属主线程访问。按客户端拆开的待分发积压，避免一个慢客户端堵住同线程其他人。
+  struct ClientBacklog
+  {
+    std::deque<PendingMessage> messages;
+    uint32_t in_worker;
+    bool ready;
+    bool worker_blocked;
+    ClientBacklog() : in_worker(0), ready(false), worker_blocked(false) {}
+  };
+  std::unordered_map<std::string, ClientBacklog> backlogs_;
+  std::deque<std::string> ready_clients_;
+  std::vector<std::vector<std::string>> blocked_by_worker_;
+  std::deque<PendingMessage> inbox_swap_;
+  // 仅属主线程。backlogs_ 里尚未提交给 worker 的消息数。
+  size_t backlog_messages_;
 
   bool is_handler_valid(MQTTProtocolHandler* handler) const;
   int safe_remove_session(const std::string& client_id, SessionInfo* info);
@@ -288,6 +323,15 @@ class ThreadLocalSessionManager
   // 调用方持有 queue_mutex_。
   void note_inbox_added(size_t count);
   void note_inbox_removed(size_t count);
+  int admit_queued(PendingMessageInfo& message);
+  void release_messages(std::deque<PendingMessage>& messages);
+};
+
+struct ClientRoute
+{
+  ThreadLocalSessionManager* manager;
+  std::shared_ptr<SessionQueueBudget> budget;
+  ClientRoute() : manager(NULL) {}
 };
 
 struct FanoutResult
@@ -318,6 +362,10 @@ class GlobalSessionManager
   void set_implicit_no_local(bool enabled) { implicit_no_local_ = enabled; }
   bool implicit_no_local() const { return implicit_no_local_; }
   void set_retain_config(const RetainConfig& config);
+  // session 上限不低于 retain.max_deliver_per_subscribe。wait_ms 为 0 表示只做配额、不等待。
+  void set_queue_config(uint32_t max_per_session, uint32_t max_per_thread, int wait_ms);
+  uint32_t session_queue_cap() const { return session_cap_; }
+  int backpressure_wait_ms() const { return backpressure_wait_ms_; }
   // false 时不把磁盘上的保留消息装进内存，也不在 SUBSCRIBE 时下发。
   void set_retain_available(bool enabled) { retain_available_ = enabled; }
   DurableStore* durable_store() const { return durable_store_.get(); }
@@ -372,6 +420,10 @@ class GlobalSessionManager
    * @brief 快速查找客户端所在的线程管理器（无锁读取）
    */
   ThreadLocalSessionManager* find_client_manager(const MQTTString& client_id);
+  int find_client_route(const MQTTString& client_id, ClientRoute& route);
+  // 一次读锁解析整批目标，routes 与 client_ids 一一对应。找不到时 manager 为 NULL。
+  int resolve_client_routes(const std::vector<MQTTString>& client_ids,
+                            std::vector<ClientRoute>& routes);
 
   /**
    * @brief 转发PUBLISH消息到指定客户端（高频调用，无锁）
@@ -391,7 +443,8 @@ class GlobalSessionManager
   int forward_publish_by_topic(const MQTTString& topic, const PublishPacket& packet,
                                const MQTTString& sender_client_id);
   int forward_publish_by_topic(const MQTTString& topic, const PublishPacket& packet,
-                               const MQTTString& sender_client_id, FanoutResult& result);
+                               const MQTTString& sender_client_id, FanoutResult& result,
+                               int backpressure_wait_ms = 0);
 
   /**
    * @brief 转发PUBLISH消息到订阅指定主题的所有客户端（使用共享内容，内存优化版本）
@@ -516,6 +569,10 @@ class GlobalSessionManager
    * @return 线程数量
    */
   size_t get_thread_count() const;
+  size_t registered_thread_count() const
+  {
+    return registered_thread_count_.load(std::memory_order_acquire);
+  }
 
   // 下列计数只在连接所在的事件线程调用。监控线程用 collect_protocol_counters 汇总。
   void note_publish_received(uint64_t payload_bytes);
@@ -536,6 +593,7 @@ class GlobalSessionManager
   void note_publish_quota_nack();
   void note_publish_quota_acked_v3();
   void note_publish_target_rejects(uint64_t count);
+  void note_publish_backpressure(uint64_t waits, uint64_t wait_ms);
   void collect_protocol_counters(ProtocolCounterSnapshot& out) const;
 
   // 只保护内存里的“订阅可见”和“保留快照”。不得跨过 socket 写、fsync 或 RPC。
@@ -583,13 +641,9 @@ class GlobalSessionManager
    * @param client_ip 客户端IP
    * @param client_port 客户端端口
    */
-  void trigger_login_event(const MQTTString& client_id,
-                          const MQTTString& username,
-                          const MQTTString& protocol_version,
-                          int keep_alive,
-                          bool clean_session,
-                          const MQTTString& client_ip = MQTTString(),
-                          int client_port = 0);
+  void trigger_login_event(const MQTTString& client_id, const MQTTString& username,
+                           const MQTTString& protocol_version, int keep_alive, bool clean_session,
+                           const MQTTString& client_ip = MQTTString(), int client_port = 0);
 
   /**
    * @brief 触发登出事件
@@ -603,15 +657,10 @@ class GlobalSessionManager
    * @param client_ip 客户端IP
    * @param client_port 客户端端口
    */
-  void trigger_logout_event(const MQTTString& client_id,
-                           const MQTTString& reason,
-                           int session_duration_seconds,
-                           int64_t bytes_sent,
-                           int64_t bytes_received,
-                           int messages_sent,
-                           int messages_received,
-                           const MQTTString& client_ip = MQTTString(),
-                           int client_port = 0);
+  void trigger_logout_event(const MQTTString& client_id, const MQTTString& reason,
+                            int session_duration_seconds, int64_t bytes_sent,
+                            int64_t bytes_received, int messages_sent, int messages_received,
+                            const MQTTString& client_ip = MQTTString(), int client_port = 0);
 
   /**
    * @brief 触发发布事件
@@ -625,15 +674,10 @@ class GlobalSessionManager
    * @param client_ip 客户端IP
    * @param client_port 客户端端口
    */
-  void trigger_publish_event(const MQTTString& client_id,
-                            const MQTTString& topic,
-                            int qos,
-                            bool retain,
-                            bool duplicate,
-                            int payload_size,
-                            const MQTTVector<uint8_t>& payload = MQTTVector<uint8_t>(),
-                            const MQTTString& client_ip = MQTTString(),
-                            int client_port = 0);
+  void trigger_publish_event(const MQTTString& client_id, const MQTTString& topic, int qos,
+                             bool retain, bool duplicate, int payload_size,
+                             const MQTTVector<uint8_t>& payload = MQTTVector<uint8_t>(),
+                             const MQTTString& client_ip = MQTTString(), int client_port = 0);
 
   /**
    * @brief 设置路由RPC客户端
@@ -683,10 +727,9 @@ class GlobalSessionManager
    * @return MQ_SUCCESS成功，其他值失败
    */
   int notify_router_client_connect(const MQTTString& client_id,
-                                  const MQTTString& username = MQTTString(),
-                                  uint32_t protocol_version = 4,
-                                  uint32_t keep_alive = 60,
-                                  bool clean_session = true);
+                                   const MQTTString& username = MQTTString(),
+                                   uint32_t protocol_version = 4, uint32_t keep_alive = 60,
+                                   bool clean_session = true);
 
   /**
    * @brief 通知路由器客户端断开
@@ -695,7 +738,7 @@ class GlobalSessionManager
    * @return MQ_SUCCESS成功，其他值失败
    */
   int notify_router_client_disconnect(const MQTTString& client_id,
-                                     const MQTTString& disconnect_reason = MQTTString());
+                                      const MQTTString& disconnect_reason = MQTTString());
 
   /**
    * @brief 通过路由器订阅主题
@@ -704,10 +747,12 @@ class GlobalSessionManager
    * @param qos QoS级别
    * @return MQ_SUCCESS成功，其他值失败
    */
-  int subscribe_topic_with_router(const MQTTString& topic_filter, const MQTTString& client_id, uint8_t qos = 0);
+  int subscribe_topic_with_router(const MQTTString& topic_filter, const MQTTString& client_id,
+                                  uint8_t qos = 0);
   int subscribe_topic_with_router(const MQTTString& topic_filter, const MQTTString& client_id,
                                   const SubscriptionOptions& options);
-  int subscribe_topic_cluster(const MQTTString& topic_filter, const MQTTString& client_id, uint8_t qos = 0);
+  int subscribe_topic_cluster(const MQTTString& topic_filter, const MQTTString& client_id,
+                              uint8_t qos = 0);
   int subscribe_topic_cluster(const MQTTString& topic_filter, const MQTTString& client_id,
                               const SubscriptionOptions& options);
 
@@ -728,16 +773,15 @@ class GlobalSessionManager
    * @return 转发的目标数量
    */
   int forward_publish_via_router(const MQTTString& topic, const PublishPacket& packet,
-                                const MQTTString& sender_client_id);
+                                 const MQTTString& sender_client_id);
   int forward_publish_via_router(const MQTTString& topic, const PublishPacket& packet,
-                                 const MQTTString& sender_client_id, FanoutResult& result);
-  int forward_publish_cluster(const MQTTString& topic,
-                              const PublishPacket& packet,
-                              const MQTTString& sender_client_id,
-                              int& delivered_count);
+                                 const MQTTString& sender_client_id, FanoutResult& result,
+                                 int backpressure_wait_ms = 0);
+  int forward_publish_cluster(const MQTTString& topic, const PublishPacket& packet,
+                              const MQTTString& sender_client_id, int& delivered_count);
   int forward_publish_cluster(const MQTTString& topic, const PublishPacket& packet,
                               const MQTTString& sender_client_id, int& delivered_count,
-                              FanoutResult& result);
+                              FanoutResult& result, int backpressure_wait_ms = 0);
 
   /**
    * @brief 检查路由器是否可用
@@ -750,6 +794,11 @@ class GlobalSessionManager
   bool implicit_no_local_ = false;
   RetainConfig retain_config_;
   bool retain_available_ = true;
+  uint32_t session_cap_ = 2000;
+  uint32_t thread_cap_ = 100000;
+  uint32_t session_high_ = 1500;
+  uint32_t session_low_ = 500;
+  int backpressure_wait_ms_ = 100;
   std::atomic<int64_t> retained_gauge_messages_{0};
   std::atomic<int64_t> retained_gauge_bytes_{0};
   std::unique_ptr<RetainStore> retain_store_;
@@ -770,11 +819,11 @@ class GlobalSessionManager
   mutable RWMutex managers_mutex_;  // 读写锁，读多写少
   std::unordered_map<std::thread::id, std::unique_ptr<ThreadLocalSessionManager>> thread_managers_;
   std::vector<ThreadLocalSessionManager*> thread_manager_array_;  // 预分配数组，支持快速遍历
+  std::atomic<size_t> registered_thread_count_;
 
   // 客户端索引（高频读写，使用读写锁优化）
   mutable RWMutex client_index_mutex_;  // 读写锁
-  std::unordered_map<std::string, ThreadLocalSessionManager*>
-      client_to_manager_;  // 直接存储管理器指针
+  std::unordered_map<std::string, ClientRoute> client_to_manager_;
   // 从查找到安装完成之前占住 Client ID，避免并发接管看到旧主人或空位后再注册一份。
   std::unordered_map<std::string, std::shared_ptr<SessionTakeoverGate>> client_reservations_;
 
@@ -858,7 +907,9 @@ class GlobalSessionManager
                           const MQTTString& sender_client_id,
                           const std::vector<std::string>& persisted_targets, size_t persisted_count,
                           const std::vector<PlannedDelivery>& planned, int& forwarded_count,
-                          FanoutResult& result);
+                          FanoutResult& result, int backpressure_wait_ms);
+  void await_target_drain(const ClientRoute& route, int64_t deadline_ms);
+  void apply_queue_limits_locked();
 };
 
 // 单例访问

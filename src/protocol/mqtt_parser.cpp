@@ -173,8 +173,7 @@ int MQTTParser::parse_connect(const uint8_t* buffer, size_t length, ConnectPacke
     return MQ_ERR_PACKET_INCOMPLETE;
   }
 
-  ConnectPacket* connect =
-      begin_packet<ConnectPacket>(allocator_);
+  ConnectPacket* connect = begin_packet<ConnectPacket>(allocator_);
   if (!connect) {
     LOG_ERROR("Failed to allocate CONNECT packet");
     return MQ_ERR_MEMORY_ALLOC;
@@ -365,8 +364,7 @@ int MQTTParser::parse_publish(const uint8_t* buffer, size_t length, PublishPacke
     return MQ_ERR_PACKET_INCOMPLETE;
   }
 
-  PublishPacket* publish =
-      begin_packet<PublishPacket>(allocator_);
+  PublishPacket* publish = begin_packet<PublishPacket>(allocator_);
   if (!publish) {
     LOG_ERROR("Failed to allocate PUBLISH packet");
     return MQ_ERR_MEMORY_ALLOC;
@@ -473,8 +471,7 @@ int MQTTParser::parse_subscribe(const uint8_t* buffer, size_t length, SubscribeP
     return MQ_ERR_PACKET_INCOMPLETE;
   }
 
-  SubscribePacket* subscribe =
-      begin_packet<SubscribePacket>(allocator_);
+  SubscribePacket* subscribe = begin_packet<SubscribePacket>(allocator_);
   if (!subscribe) {
     LOG_ERROR("Failed to allocate SUBSCRIBE packet");
     return MQ_ERR_MEMORY_ALLOC;
@@ -516,7 +513,8 @@ int MQTTParser::parse_subscribe(const uint8_t* buffer, size_t length, SubscribeP
   // Parse properties (MQTT v5 only)
   if (!is_legacy_protocol_hint()) {
     size_t properties_bytes_read = 0;
-    ret = parse_properties(buffer + pos, payload_end - pos, subscribe->properties, properties_bytes_read);
+    ret = parse_properties(buffer + pos, payload_end - pos, subscribe->properties,
+                           properties_bytes_read);
     if (ret != 0) {
       LOG_ERROR("Failed to parse properties");
       subscribe->~SubscribePacket();
@@ -564,7 +562,8 @@ int MQTTParser::parse_subscribe(const uint8_t* buffer, size_t length, SubscribeP
 
 int MQTTParser::parse_connack(const uint8_t* buffer, size_t length, ConnAckPacket** packet)
 {
-  if (length < 4) {  // Fixed header (1 byte) + remaining length (min 1 byte) + variable header (min 2 bytes)
+  if (length <
+      4) {  // Fixed header (1 byte) + remaining length (min 1 byte) + variable header (min 2 bytes)
     return MQ_ERR_PACKET_INVALID;
   }
 
@@ -579,7 +578,8 @@ int MQTTParser::parse_connack(const uint8_t* buffer, size_t length, ConnAckPacke
   // 跳过remaining length字段
   uint32_t remaining_length;
   size_t remaining_length_bytes;
-  int ret = parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
+  int ret =
+      parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
   if (ret != 0) {
     connack->~ConnAckPacket();
     allocator_->deallocate(connack, sizeof(ConnAckPacket));
@@ -626,12 +626,13 @@ int MQTTParser::parse_connack(const uint8_t* buffer, size_t length, ConnAckPacke
   pos++;
 
   // 计算剩余的属性数据长度
-  size_t properties_length = remaining_length - 2; // 减去会话标志和原因码的2字节
+  size_t properties_length = remaining_length - 2;  // 减去会话标志和原因码的2字节
 
   // 解析属性
   if (properties_length > 0) {
     size_t properties_bytes_read = 0;
-    ret = parse_properties(buffer + pos, properties_length, connack->properties, properties_bytes_read);
+    ret = parse_properties(buffer + pos, properties_length, connack->properties,
+                           properties_bytes_read);
     if (ret != 0) {
       connack->~ConnAckPacket();
       allocator_->deallocate(connack, sizeof(ConnAckPacket));
@@ -665,7 +666,8 @@ int MQTTParser::parse_puback(const uint8_t* buffer, size_t length, PubAckPacket*
   // 跳过remaining length字段
   uint32_t remaining_length;
   size_t remaining_length_bytes;
-  int ret = parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
+  int ret =
+      parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
   if (ret != 0) {
     puback->~PubAckPacket();
     allocator_->deallocate(puback, sizeof(PubAckPacket));
@@ -707,7 +709,8 @@ int MQTTParser::parse_puback(const uint8_t* buffer, size_t length, PubAckPacket*
     // 解析属性
     if (pos < payload_end) {
       size_t properties_bytes_read = 0;
-      ret = parse_properties(buffer + pos, payload_end - pos, puback->properties, properties_bytes_read);
+      ret = parse_properties(buffer + pos, payload_end - pos, puback->properties,
+                             properties_bytes_read);
       if (ret != 0) {
         puback->~PubAckPacket();
         allocator_->deallocate(puback, sizeof(PubAckPacket));
@@ -740,7 +743,8 @@ int MQTTParser::parse_pubrec(const uint8_t* buffer, size_t length, PubRecPacket*
   // 跳过remaining length字段
   uint32_t remaining_length;
   size_t remaining_length_bytes;
-  int ret = parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
+  int ret =
+      parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
   if (ret != 0) {
     pubrec->~PubRecPacket();
     allocator_->deallocate(pubrec, sizeof(PubRecPacket));
@@ -782,7 +786,8 @@ int MQTTParser::parse_pubrec(const uint8_t* buffer, size_t length, PubRecPacket*
     // 解析属性
     if (pos < payload_end) {
       size_t properties_bytes_read = 0;
-      ret = parse_properties(buffer + pos, payload_end - pos, pubrec->properties, properties_bytes_read);
+      ret = parse_properties(buffer + pos, payload_end - pos, pubrec->properties,
+                             properties_bytes_read);
       if (ret != 0) {
         pubrec->~PubRecPacket();
         allocator_->deallocate(pubrec, sizeof(PubRecPacket));
@@ -800,7 +805,8 @@ int MQTTParser::parse_pubrec(const uint8_t* buffer, size_t length, PubRecPacket*
 
 int MQTTParser::parse_pubrel(const uint8_t* buffer, size_t length, PubRelPacket** packet)
 {
-  if (length < 4) {  // Fixed header (1 byte) + remaining length (min 1 byte) + variable header (min 2 bytes)
+  if (length <
+      4) {  // Fixed header (1 byte) + remaining length (min 1 byte) + variable header (min 2 bytes)
     return MQ_ERR_PACKET_INVALID;
   }
 
@@ -815,7 +821,8 @@ int MQTTParser::parse_pubrel(const uint8_t* buffer, size_t length, PubRelPacket*
   // 跳过remaining length字段
   uint32_t remaining_length;
   size_t remaining_length_bytes;
-  int ret = parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
+  int ret =
+      parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
   if (ret != 0) {
     pubrel->~PubRelPacket();
     allocator_->deallocate(pubrel, sizeof(PubRelPacket));
@@ -851,7 +858,7 @@ int MQTTParser::parse_pubrel(const uint8_t* buffer, size_t length, PubRelPacket*
   }
 
   // 计算剩余的数据长度
-  size_t payload_end = pos + remaining_length - 2; // 减去包ID的2字节
+  size_t payload_end = pos + remaining_length - 2;  // 减去包ID的2字节
 
   // 解析原因码（如果存在）
   if (pos < payload_end) {
@@ -861,7 +868,8 @@ int MQTTParser::parse_pubrel(const uint8_t* buffer, size_t length, PubRelPacket*
     // 解析属性（如果存在）
     if (pos < payload_end) {
       size_t properties_bytes_read = 0;
-      ret = parse_properties(buffer + pos, payload_end - pos, pubrel->properties, properties_bytes_read);
+      ret = parse_properties(buffer + pos, payload_end - pos, pubrel->properties,
+                             properties_bytes_read);
       if (ret != 0) {
         pubrel->~PubRelPacket();
         allocator_->deallocate(pubrel, sizeof(PubRelPacket));
@@ -879,7 +887,8 @@ int MQTTParser::parse_pubrel(const uint8_t* buffer, size_t length, PubRelPacket*
 
 int MQTTParser::parse_pubcomp(const uint8_t* buffer, size_t length, PubCompPacket** packet)
 {
-  if (length < 4) {  // Fixed header (1 byte) + remaining length (min 1 byte) + variable header (min 2 bytes)
+  if (length <
+      4) {  // Fixed header (1 byte) + remaining length (min 1 byte) + variable header (min 2 bytes)
     return MQ_ERR_PACKET_INVALID;
   }
 
@@ -894,7 +903,8 @@ int MQTTParser::parse_pubcomp(const uint8_t* buffer, size_t length, PubCompPacke
   // 跳过remaining length字段
   uint32_t remaining_length;
   size_t remaining_length_bytes;
-  int ret = parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
+  int ret =
+      parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
   if (ret != 0) {
     pubcomp->~PubCompPacket();
     allocator_->deallocate(pubcomp, sizeof(PubCompPacket));
@@ -930,7 +940,7 @@ int MQTTParser::parse_pubcomp(const uint8_t* buffer, size_t length, PubCompPacke
   }
 
   // 计算剩余的数据长度
-  size_t payload_end = pos + remaining_length - 2; // 减去包ID的2字节
+  size_t payload_end = pos + remaining_length - 2;  // 减去包ID的2字节
 
   // 解析原因码（如果存在）
   if (pos < payload_end) {
@@ -940,7 +950,8 @@ int MQTTParser::parse_pubcomp(const uint8_t* buffer, size_t length, PubCompPacke
     // 解析属性（如果存在）
     if (pos < payload_end) {
       size_t properties_bytes_read = 0;
-      ret = parse_properties(buffer + pos, payload_end - pos, pubcomp->properties, properties_bytes_read);
+      ret = parse_properties(buffer + pos, payload_end - pos, pubcomp->properties,
+                             properties_bytes_read);
       if (ret != 0) {
         pubcomp->~PubCompPacket();
         allocator_->deallocate(pubcomp, sizeof(PubCompPacket));
@@ -973,7 +984,8 @@ int MQTTParser::parse_suback(const uint8_t* buffer, size_t length, SubAckPacket*
   // 跳过remaining length字段
   uint32_t remaining_length;
   size_t remaining_length_bytes;
-  int ret = parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
+  int ret =
+      parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
   if (ret != 0) {
     suback->~SubAckPacket();
     allocator_->deallocate(suback, sizeof(SubAckPacket));
@@ -998,7 +1010,7 @@ int MQTTParser::parse_suback(const uint8_t* buffer, size_t length, SubAckPacket*
   pos += 2;
 
   // 计算剩余的数据长度，用于属性和原因码
-  size_t payload_end = pos + remaining_length - 2; // 减去包ID的2字节
+  size_t payload_end = pos + remaining_length - 2;  // 减去包ID的2字节
 
   if (!is_legacy_protocol_hint()) {
     // 解析属性
@@ -1049,7 +1061,8 @@ int MQTTParser::parse_unsuback(const uint8_t* buffer, size_t length, UnsubAckPac
   // 跳过remaining length字段
   uint32_t remaining_length;
   size_t remaining_length_bytes;
-  int ret = parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
+  int ret =
+      parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
   if (ret != 0) {
     unsuback->~UnsubAckPacket();
     allocator_->deallocate(unsuback, sizeof(UnsubAckPacket));
@@ -1084,12 +1097,13 @@ int MQTTParser::parse_unsuback(const uint8_t* buffer, size_t length, UnsubAckPac
   }
 
   // 计算剩余的数据长度，用于属性和原因码
-  size_t payload_end = pos + remaining_length - 2; // 减去包ID的2字节
+  size_t payload_end = pos + remaining_length - 2;  // 减去包ID的2字节
 
   // 解析属性
   if (pos < payload_end) {
     size_t properties_bytes_read = 0;
-    ret = parse_properties(buffer + pos, payload_end - pos, unsuback->properties, properties_bytes_read);
+    ret = parse_properties(buffer + pos, payload_end - pos, unsuback->properties,
+                           properties_bytes_read);
     if (ret != 0) {
       unsuback->~UnsubAckPacket();
       allocator_->deallocate(unsuback, sizeof(UnsubAckPacket));
@@ -1138,8 +1152,7 @@ int MQTTParser::parse_disconnect(const uint8_t* buffer, size_t length, Disconnec
     return MQ_ERR_PACKET_INCOMPLETE;
   }
 
-  DisconnectPacket* disconnect =
-      begin_packet<DisconnectPacket>();
+  DisconnectPacket* disconnect = begin_packet<DisconnectPacket>();
   disconnect->type = PacketType::DISCONNECT;
   disconnect->reason_code = ReasonCode::NormalDisconnection;
 
@@ -1227,12 +1240,13 @@ int MQTTParser::parse_auth(const uint8_t* buffer, size_t length, AuthPacket** pa
   size_t pos = 0;
 
   // Skip fixed header (packet type + remaining length)
-  pos++; // Skip packet type byte
+  pos++;  // Skip packet type byte
 
   // Skip remaining length bytes
   uint32_t remaining_length;
   size_t remaining_length_bytes;
-  int ret = parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
+  int ret =
+      parse_remaining_length(buffer + pos, length - pos, remaining_length, remaining_length_bytes);
   if (ret != 0) {
     LOG_ERROR("Failed to parse remaining length");
     auth->~AuthPacket();
@@ -1250,7 +1264,8 @@ int MQTTParser::parse_auth(const uint8_t* buffer, size_t length, AuthPacket** pa
     // Parse properties if present
     if (pos < payload_end) {
       size_t properties_bytes_read = 0;
-      ret = parse_properties(buffer + pos, payload_end - pos, auth->properties, properties_bytes_read);
+      ret = parse_properties(buffer + pos, payload_end - pos, auth->properties,
+                             properties_bytes_read);
       if (ret != 0) {
         LOG_ERROR("Failed to parse properties");
         auth->~AuthPacket();
@@ -1288,14 +1303,14 @@ int MQTTParser::parse_remaining_length(const uint8_t* buffer, size_t length,
 
     uint8_t byte = buffer[bytes_read++];
     remaining_length += (byte & 0x7F) * multiplier;
-    
+
     if (multiplier > 128 * 128 * 128) {
       LOG_ERROR("Remaining length exceeds maximum value");
       return MQ_ERR_PACKET_INVALID;
     }
-    
+
     multiplier *= 128;
-    
+
     if ((byte & 0x80) == 0) {
       break;
     }
@@ -1325,13 +1340,13 @@ int MQTTParser::parse_mqtt_string(const uint8_t* buffer, size_t length, MQTTStri
 {
   int ret = mqtt::parse_mqtt_string(buffer, length, str, bytes_read);
   int mapped_error = map_string_util_error(ret);
-  
+
   if (mapped_error == MQ_ERR_PACKET_INCOMPLETE) {
     LOG_ERROR("Packet too short for string");
   } else if (mapped_error == MQ_ERR_PACKET_INVALID) {
     LOG_ERROR("String parsing failed with error: {}", ret);
   }
-  
+
   return mapped_error;
 }
 
@@ -1340,13 +1355,13 @@ int MQTTParser::parse_string(const uint8_t* buffer, size_t length, std::string& 
 {
   int ret = mqtt::parse_string(buffer, length, str, bytes_read);
   int mapped_error = map_string_util_error(ret);
-  
+
   if (mapped_error == MQ_ERR_PACKET_INCOMPLETE) {
     LOG_ERROR("Packet too short for string");
   } else if (mapped_error == MQ_ERR_PACKET_INVALID) {
     LOG_ERROR("String parsing failed with error: {}", ret);
   }
-  
+
   return mapped_error;
 }
 
@@ -1355,13 +1370,13 @@ int MQTTParser::parse_binary_data(const uint8_t* buffer, size_t length, std::vec
 {
   int ret = mqtt::parse_binary_data(buffer, length, data, bytes_read);
   int mapped_error = map_string_util_error(ret);
-  
+
   if (mapped_error == MQ_ERR_PACKET_INCOMPLETE) {
     LOG_ERROR("Packet too short for binary data");
   } else if (mapped_error == MQ_ERR_PACKET_INVALID) {
     LOG_ERROR("Binary data parsing failed with error: {}", ret);
   }
-  
+
   return mapped_error;
 }
 
@@ -1386,15 +1401,16 @@ int MQTTParser::parse_properties(const uint8_t* buffer, size_t length, Propertie
   }
 
   size_t properties_end = bytes_read + properties_length;
-  
+
   while (bytes_read < properties_end) {
     if (bytes_read >= length) {
-      LOG_ERROR("Properties parsing: buffer overflow, bytes_read={}, length={}", bytes_read, length);
+      LOG_ERROR("Properties parsing: buffer overflow, bytes_read={}, length={}", bytes_read,
+                length);
       return MQ_ERR_PACKET_INVALID;
     }
-    
+
     PropertyType type = static_cast<PropertyType>(buffer[bytes_read++]);
-    
+
     switch (type) {
       case PropertyType::PayloadFormatIndicator:
         properties.payload_format_indicator = buffer[bytes_read++];
@@ -1585,7 +1601,8 @@ int MQTTParser::parse_properties(const uint8_t* buffer, size_t length, Propertie
         // According to MQTT v5.0 specification, unknown properties should be ignored
         // However, we cannot safely skip them without knowing their length
         // For now, we'll log a warning and fail gracefully
-        LOG_WARN("Unknown property type: 0x{:02x}, failing packet parsing", static_cast<uint8_t>(type));
+        LOG_WARN("Unknown property type: 0x{:02x}, failing packet parsing",
+                 static_cast<uint8_t>(type));
         return MQ_ERR_PACKET_INVALID;
     }
   }
@@ -1702,7 +1719,7 @@ int MQTTParser::serialize_connect(const ConnectPacket* packet, MQTTBuffer& buffe
       if (ret != 0)
         return ret;
     }
-    
+
     ret = serialize_mqtt_string(packet->will_topic, buffer);
     if (ret != 0)
       return ret;
@@ -1739,81 +1756,105 @@ int MQTTParser::serialize_publish(const PublishPacket* packet, MQTTBuffer& buffe
   return ret;
 }
 
-int MQTTParser::serialize_publish_header(const MQTTString& topic, uint8_t qos, bool retain,
-                                         bool dup, uint16_t packet_id,
-                                         const Properties& properties, size_t payload_size,
-                                         MQTTBuffer& buffer)
+namespace {
+bool publish_properties_empty(const Properties& properties)
 {
+  return properties.payload_format_indicator == 0 && properties.message_expiry_interval == 0 &&
+         !properties.has_message_expiry_interval && properties.content_type.empty() &&
+         properties.response_topic.empty() && properties.correlation_data.empty() &&
+         properties.subscription_identifier == 0 && properties.session_expiry_interval == 0 &&
+         !properties.has_session_expiry_interval && properties.assigned_client_identifier.empty() &&
+         properties.server_keep_alive == 0 && properties.authentication_method.empty() &&
+         properties.authentication_data.empty() && !properties.request_problem_information &&
+         properties.will_delay_interval == 0 && !properties.request_response_information &&
+         properties.response_information.empty() && properties.server_reference.empty() &&
+         properties.reason_string.empty() && properties.receive_maximum == 0 &&
+         properties.topic_alias_maximum == 0 && properties.topic_alias == 0 &&
+         properties.maximum_qos == 0 && !properties.has_maximum_qos &&
+         properties.retain_available && properties.user_properties.empty() &&
+         properties.maximum_packet_size == 0 && properties.wildcard_subscription_available &&
+         properties.subscription_identifier_available && properties.shared_subscription_available;
+}
+}  // namespace
+
+int MQTTParser::serialize_publish_header(const MQTTString& topic, uint8_t qos, bool retain,
+                                         bool dup, uint16_t packet_id, const Properties& properties,
+                                         size_t payload_size, MQTTBuffer& buffer)
+{
+  int ret = MQ_SUCCESS;
   buffer.clear();  // 重置buffer以便复用
   const bool is_legacy = is_legacy_protocol_hint();
 
   MQTTBuffer temp_properties_buffer(allocator_);
-  int ret = MQ_SUCCESS;
-  if (!is_legacy) {
+  const bool empty_properties = !is_legacy && publish_properties_empty(properties);
+  size_t properties_size = 0;
+  if (!is_legacy && !empty_properties) {
     // First, serialize properties to calculate their actual size
     ret = serialize_properties(properties, temp_properties_buffer);
-    if (ret != 0)
-      return ret;
+    if (MQ_SUCC(ret)) {
+      properties_size = temp_properties_buffer.size();
+    }
+  } else if (empty_properties) {
+    properties_size = 1;
   }
 
-  // Calculate total length (properties buffer already includes length encoding)
   size_t total_length = 0;
-  total_length += 2 + topic.length();  // Topic name
-  if (qos > 0) {
-    total_length += 2;  // Packet ID
+  if (MQ_SUCC(ret)) {
+    // Calculate total length (properties buffer already includes length encoding)
+    total_length += 2 + topic.length();  // Topic name
+    if (qos > 0) {
+      total_length += 2;  // Packet ID
+    }
+
+    if (!is_legacy) {
+      // Properties: complete properties buffer (already includes length encoding)
+      total_length += properties_size;
+    }
+
+    total_length += payload_size;
+    if (total_length > 268435455) {
+      ret = MQ_ERR_PACKET_TOO_LARGE;
+    }
   }
 
-  if (!is_legacy) {
-    // Properties: complete properties buffer (already includes length encoding)
-    total_length += temp_properties_buffer.size();
+  if (MQ_SUCC(ret)) {
+    ret = buffer.reserve(1 + 4 + total_length - payload_size);
   }
 
-  total_length += payload_size;
-  if (total_length > 268435455) {
-    return MQ_ERR_PACKET_TOO_LARGE;
+  if (MQ_SUCC(ret)) {
+    // Packet type and flags
+    uint8_t type_flags = static_cast<uint8_t>(PacketType::PUBLISH);
+    type_flags |= dup ? 0x08 : 0x00;
+    type_flags |= (qos & 0x03) << 1;
+    type_flags |= retain ? 0x01 : 0x00;
+    ret = buffer.push_back(type_flags);
   }
 
-  ret = buffer.reserve(1 + 4 + total_length - payload_size);
-  if (ret != 0)
-    return ret;
+  if (MQ_SUCC(ret)) {
+    ret = serialize_remaining_length(static_cast<uint32_t>(total_length), buffer);
+  }
 
-  // Packet type and flags
-  uint8_t type_flags = static_cast<uint8_t>(PacketType::PUBLISH);
-  type_flags |= dup ? 0x08 : 0x00;
-  type_flags |= (qos & 0x03) << 1;
-  type_flags |= retain ? 0x01 : 0x00;
-  ret = buffer.push_back(type_flags);
-  if (ret != 0)
-    return ret;
+  if (MQ_SUCC(ret)) {
+    ret = serialize_mqtt_string(topic, buffer);
+  }
 
-  // Remaining length
-  ret = serialize_remaining_length(static_cast<uint32_t>(total_length), buffer);
-  if (ret != 0)
-    return ret;
-
-  // Topic name
-  ret = serialize_mqtt_string(topic, buffer);
-  if (ret != 0)
-    return ret;
-
-  // Packet ID
-  if (qos > 0) {
+  if (MQ_SUCC(ret) && qos > 0) {
     ret = buffer.push_back((packet_id >> 8) & 0xFF);
-    if (ret != 0)
-      return ret;
-    ret = buffer.push_back(packet_id & 0xFF);
-    if (ret != 0)
-      return ret;
+    if (MQ_SUCC(ret)) {
+      ret = buffer.push_back(packet_id & 0xFF);
+    }
   }
 
-  if (!is_legacy) {
-    // Properties - directly append the complete properties buffer (includes length encoding)
-    ret = buffer.append(temp_properties_buffer.data(), temp_properties_buffer.size());
-    if (ret != 0)
-      return ret;
+  if (MQ_SUCC(ret) && !is_legacy) {
+    if (empty_properties) {
+      ret = buffer.push_back(0);
+    } else {
+      // Properties - directly append the complete properties buffer (includes length encoding)
+      ret = buffer.append(temp_properties_buffer.data(), temp_properties_buffer.size());
+    }
   }
 
-  return MQ_SUCCESS;
+  return ret;
 }
 
 int MQTTParser::serialize_connack(const ConnAckPacket* packet, MQTTBuffer& buffer)
@@ -2353,9 +2394,10 @@ int MQTTParser::serialize_subscribe(const SubscribePacket* packet, MQTTBuffer& b
 {
   buffer.clear();
   const bool is_legacy = is_legacy_protocol_hint();
-  
+
   // Packet type
-  int ret = buffer.push_back(static_cast<uint8_t>(PacketType::SUBSCRIBE) | 0x02);  // Set reserved bits
+  int ret =
+      buffer.push_back(static_cast<uint8_t>(PacketType::SUBSCRIBE) | 0x02);  // Set reserved bits
   if (ret != 0)
     return ret;
 
@@ -2378,7 +2420,7 @@ int MQTTParser::serialize_subscribe(const SubscribePacket* packet, MQTTBuffer& b
   // Subscriptions
   for (size_t i = 0; i < packet->subscriptions.size(); ++i) {
     total_length += 2 + packet->subscriptions[i].topic_filter.length();  // Topic filter
-    total_length += 1;                                                    // Options
+    total_length += 1;                                                   // Options
   }
 
   // Remaining length
@@ -2434,11 +2476,11 @@ int MQTTParser::serialize_string(const std::string& str, MQTTBuffer& buffer)
 {
   int ret = mqtt::serialize_string(str, buffer);
   int mapped_error = map_string_util_error(ret);
-  
+
   if (mapped_error == MQ_ERR_PACKET_INVALID) {
     LOG_ERROR("String serialization failed with error: %d", ret);
   }
-  
+
   return mapped_error;
 }
 
@@ -2446,11 +2488,11 @@ int MQTTParser::serialize_mqtt_string(const MQTTString& str, MQTTBuffer& buffer)
 {
   int ret = mqtt::serialize_mqtt_string(str, buffer);
   int mapped_error = map_string_util_error(ret);
-  
+
   if (mapped_error == MQ_ERR_PACKET_INVALID) {
     LOG_ERROR("String serialization failed with error: %d", ret);
   }
-  
+
   return mapped_error;
 }
 
@@ -2458,11 +2500,11 @@ int MQTTParser::serialize_binary_data(const std::vector<uint8_t>& data, MQTTBuff
 {
   int ret = mqtt::serialize_binary_data(data, buffer);
   int mapped_error = map_string_util_error(ret);
-  
+
   if (mapped_error == MQ_ERR_PACKET_INVALID) {
     LOG_ERROR("Binary data serialization failed with error: %d", ret);
   }
-  
+
   return mapped_error;
 }
 
@@ -2470,11 +2512,11 @@ int MQTTParser::serialize_mqtt_binary_data(const MQTTByteVector& data, MQTTBuffe
 {
   int ret = mqtt::serialize_mqtt_binary_data(data, buffer);
   int mapped_error = map_string_util_error(ret);
-  
+
   if (mapped_error == MQ_ERR_PACKET_INVALID) {
     LOG_ERROR("Binary data serialization failed with error: %d", ret);
   }
-  
+
   return mapped_error;
 }
 
@@ -2917,9 +2959,10 @@ int MQTTParser::serialize_unsubscribe(const UnsubscribePacket* packet, MQTTBuffe
 {
   buffer.clear();
   const bool is_legacy = is_legacy_protocol_hint();
-  
+
   // Packet type
-  int ret = buffer.push_back(static_cast<uint8_t>(PacketType::UNSUBSCRIBE) | 0x02);  // Set reserved bits
+  int ret =
+      buffer.push_back(static_cast<uint8_t>(PacketType::UNSUBSCRIBE) | 0x02);  // Set reserved bits
   if (ret != 0)
     return ret;
 
@@ -2981,8 +3024,7 @@ int MQTTParser::parse_unsubscribe(const uint8_t* buffer, size_t length, Unsubscr
     return MQ_ERR_PACKET_INCOMPLETE;
   }
 
-  UnsubscribePacket* unsubscribe =
-      begin_packet<UnsubscribePacket>(allocator_);
+  UnsubscribePacket* unsubscribe = begin_packet<UnsubscribePacket>(allocator_);
   if (!unsubscribe) {
     LOG_ERROR("Failed to allocate UNSUBSCRIBE packet");
     return MQ_ERR_MEMORY_ALLOC;
@@ -3024,8 +3066,8 @@ int MQTTParser::parse_unsubscribe(const uint8_t* buffer, size_t length, Unsubscr
   // Parse properties (MQTT v5 only)
   if (!is_legacy_protocol_hint()) {
     size_t properties_bytes_read = 0;
-    ret =
-        parse_properties(buffer + pos, payload_end - pos, unsubscribe->properties, properties_bytes_read);
+    ret = parse_properties(buffer + pos, payload_end - pos, unsubscribe->properties,
+                           properties_bytes_read);
     if (ret != 0) {
       LOG_ERROR("Failed to parse properties");
       unsubscribe->~UnsubscribePacket();

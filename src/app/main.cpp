@@ -25,6 +25,9 @@ int run_mqtt_server(const mqtt::Config& config)
     session_manager.set_implicit_no_local(config.mqtt.implicit_no_local);
     session_manager.set_retain_available(config.mqtt.retain_available);
     session_manager.set_retain_config(config.retain);
+    session_manager.set_queue_config(config.mqtt.max_queued_messages_per_session,
+                                     config.mqtt.max_queued_messages_per_thread,
+                                     config.mqtt.publish_backpressure_max_wait_ms);
 
     try {
       session_manager.configure_persistence(config.persistence);

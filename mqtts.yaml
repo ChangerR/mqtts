@@ -23,6 +23,9 @@ mqtt:
   receive_maximum: 65535  # 必须 >= 1。CONNACK Receive Maximum
   allow_mqtt3x: true  # 允许 MQTT 3.1 / 3.1.1 客户端
   v3_quota_exceeded_action: "ack"  # 3.1/3.1.1 发布者的全部在线目标被配额拒绝时：ack 回成功并计数，disconnect 不确认并断开
+  max_queued_messages_per_session: 2000  # 单个会话未完成的入队消息上限。小于 retain.max_deliver_per_subscribe 时启动告警并以后者为准
+  max_queued_messages_per_thread: 100000  # 单个事件线程未完成的入队消息上限，不得小于会话上限
+  publish_backpressure_max_wait_ms: 100  # broker 忙不过来时发布者最多等待的毫秒数。0 表示只做配额、不等待。慢消费者不反压发布者
 
 # 内存配置
 memory:

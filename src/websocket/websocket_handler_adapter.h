@@ -21,6 +21,7 @@ class WebSocketHandlerAdapter : public mqtt::MQTTProtocolHandler
       bool retain = false, bool dup = false,
       const mqtt::Properties& properties = mqtt::Properties(),
       std::shared_ptr<mqtt::auth::AuthorizationRequest>* pending = nullptr) override;
+  bool supports_direct_qos0() const override { return false; }
 
   // We don't need to override process() since this is only used for message forwarding
   // The actual processing is done by the WebSocketProtocolHandler

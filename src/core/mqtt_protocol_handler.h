@@ -11,20 +11,21 @@
 #include "mqtt_allocator.h"
 #include "mqtt_auth_interface.h"
 #include "mqtt_buffer.h"
+#include "mqtt_config.h"
+#include "mqtt_connection_watch.h"
 #include "mqtt_coroutine_utils.h"
 #include "mqtt_define.h"
 #include "mqtt_durable_store.h"
+#include "mqtt_flow_control.h"
+#include "mqtt_message_queue.h"
 #include "mqtt_packet.h"
 #include "mqtt_parser.h"
 #include "mqtt_runtime.h"
-#include "mqtt_config.h"
-#include "mqtt_connection_watch.h"
-#include "mqtt_flow_control.h"
+#include "mqtt_socket.h"
+#include "mqtt_stl_allocator.h"
+#include "mqtt_takeover.h"
 #include "mqtt_topic_alias.h"
 #include "mqtt_will.h"
-#include "mqtt_socket.h"
-#include "mqtt_takeover.h"
-#include "mqtt_stl_allocator.h"
 
 namespace mqtt {
 
@@ -77,10 +78,7 @@ class MQTTProtocolHandler
   GlobalSessionManager* get_session_manager() const { return session_manager_; }
 
   // Authentication manager integration
-  void set_auth_manager(auth::AuthManager* auth_manager)
-  {
-    auth_manager_ = auth_manager;
-  }
+  void set_auth_manager(auth::AuthManager* auth_manager) { auth_manager_ = auth_manager; }
   auth::AuthManager* get_auth_manager() const { return auth_manager_; }
 
   // 启动时冻结的只读限额。空指针表示使用 ProtocolLimits 默认值。
@@ -94,6 +92,15 @@ class MQTTProtocolHandler
   }
   const ProtocolLimits& effective_limits() const;
   bool is_mqtt3x_allowed() const { return allow_mqtt3x_; }
+
+  void set_queue_budget(const std::shared_ptr<SessionQueueBudget>& budget)
+  {
+    queue_budget_ = budget;
+    if (socket_) {
+      socket_->set_send_block_hook(budget ? &MQTTProtocolHandler::note_queue_stall : NULL,
+                                   budget.get());
+    }
+  }
 
   void set_connection_established(std::chrono::steady_clock::time_point when)
   {
@@ -141,10 +148,15 @@ class MQTTProtocolHandler
 
   // Publish message sender
   virtual int send_publish(const MQTTString& topic, const MQTTByteVector& payload, uint8_t qos = 0,
-                   bool retain = false, bool dup = false,
-                   const Properties& properties = Properties(),
-                   std::shared_ptr<auth::AuthorizationRequest>* pending = nullptr);
+                           bool retain = false, bool dup = false,
+                           const Properties& properties = Properties(),
+                           std::shared_ptr<auth::AuthorizationRequest>* pending = nullptr);
   virtual int send_publish(const PublishPacket& packet);
+  // 同线程 QoS0：套接字立刻能写下整包就直接发，否则返回 MQ_ERR_SOCKET_TIMEOUT，调用方再入队。
+  // WebSocket 要走桥接封装；在线授权要走可延期的 check_delivery。这两种情况返回 false。
+  virtual bool supports_direct_qos0() const { return auth_manager_ == NULL; }
+  int try_send_publish_qos0(const MQTTString& topic, const MQTTByteVector& payload, bool retain,
+                            const Properties& properties);
   // Sends DISCONNECT 0x97 when negotiated and closes; the connection cannot keep
   // its delivery guarantees once its memory budget is exhausted.
   int close_for_memory_budget();
@@ -157,7 +169,7 @@ class MQTTProtocolHandler
 
   // 客户端在 CONNECT 里声明的接收窗口和最大报文。所有会话都记录，不只是持久化会话。
   void observe_client_flow(uint8_t protocol_version, uint16_t receive_maximum,
-                          uint32_t maximum_packet_size);
+                           uint32_t maximum_packet_size);
   bool outbound_exceeds_client_maximum(size_t bytes) const;
   static void omit_optional_outbound_properties(Properties& properties);
   uint8_t granted_qos_limit() const;
@@ -165,7 +177,7 @@ class MQTTProtocolHandler
   void release_inbound_qos2(uint16_t packet_id);
   void release_outbound_packet_id(uint16_t packet_id);
   ConnectionFlow::AckDisposition classify_outbound_ack(uint16_t packet_id,
-                                                      ConnectionFlow::AckKind kind) const
+                                                       ConnectionFlow::AckKind kind) const
   {
     return flow_.classify_outbound_ack(packet_id, kind);
   }
@@ -180,7 +192,8 @@ class MQTTProtocolHandler
 
   // Topic subscription management. already_present is set when the filter was
   // already on this connection; P0-7 Retain Handling needs that fact.
-  int add_subscription(const MQTTString& topic, const SubscriptionOptions& options = SubscriptionOptions(),
+  int add_subscription(const MQTTString& topic,
+                       const SubscriptionOptions& options = SubscriptionOptions(),
                        bool* already_present = nullptr);
   int remove_subscription(const MQTTString& topic);
   int get_subscriptions(MQTTVector<MQTTString>& subscriptions) const;
@@ -268,6 +281,7 @@ class MQTTProtocolHandler
   bool allow_mqtt3x_;
 
   MQTTBuffer* serialize_buffer_;  // 复用的序列化缓冲区
+  MQTTBuffer* qos0_header_;       // 同线程 QoS0 直发复用的报文头
 
   // 写入锁状态和条件变量，支持超时等待
   mutable std::atomic<bool> write_lock_acquired_;
@@ -275,6 +289,9 @@ class MQTTProtocolHandler
 
   // Session manager
   GlobalSessionManager* session_manager_;
+  std::shared_ptr<SessionQueueBudget> queue_budget_;
+  static void note_queue_stall(void* budget);
+  void finish_queue_send(int result, bool blocked);
 
   // Authentication manager
   auth::AuthManager* auth_manager_;
