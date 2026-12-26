@@ -15,7 +15,8 @@ namespace mqtt {
 class ThreadLocalSessionManager;
 
 // 写阻塞持续不到这个时间，只当作瞬时 EAGAIN。健康订阅者继续走背压，不关配额等待。
-const int kTransientStallGraceMs = 20;
+// 发送等待按 50ms 一片。宽限期短于这一片时，一次调度抖动就会把快订阅者标成慢消费者。
+const int kTransientStallGraceMs = 50;
 
 // 一个会话已入队未完成的消息数，以及最近一次被判定为慢消费者的时刻。
 // queued 与 last_stall_ms 可被发布线程和会话所属线程同时访问，只用 relaxed/acquire/release。

@@ -159,7 +159,7 @@ void MQTTProtocolHandler::note_queue_stall(void* arg)
       budget->stall_started_ms.compare_exchange_strong(started, now_ms, std::memory_order_release,
                                                        std::memory_order_relaxed);
     }
-    // 等待期间只靠 send_blocked 和 20ms 宽限期。这里不写 last_stall_ms：瞬时 EAGAIN
+    // 等待期间只靠 send_blocked 和宽限期。这里不写 last_stall_ms：瞬时 EAGAIN
     // 一旦先清 send_blocked 再清时间戳，发布线程会把健康订阅者当成慢消费者并灌满配额。
     budget->send_blocked.store(1, std::memory_order_release);
   }

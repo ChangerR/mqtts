@@ -236,7 +236,7 @@ int MQTTSocket::send(const uint8_t* buf, int len, int timeout_ms)
           auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                                deadline - std::chrono::steady_clock::now())
                                .count();
-          // 50ms 一片。等待期间 send_blocked 一直为 1，超过 20ms 宽限期后按慢消费者处理。
+          // 50ms 一片。等待期间 send_blocked 一直为 1，超过宽限期后按慢消费者处理。
           int ready =
               write_poll < 0
                   ? -1
